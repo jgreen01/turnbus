@@ -97,7 +97,10 @@
       justify-content: space-between;
       font-size: 13px;
       font-weight: 600;
+      gap: 6px;
     }
+    .nav-agent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .nav-agent-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px; }
     .nav-sub {
       font-size: 11px;
       color: var(--muted);
@@ -138,6 +141,11 @@
       padding: 1px 6px;
       border-radius: 999px;
     }
+    .passive-badge {
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
     .main {
       flex: 1;
       min-width: 0;
@@ -153,6 +161,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
+      flex-wrap: wrap;
     }
     .topbar-view { min-width: 0; }
     .topbar-title { font-size: 15px; font-weight: 700; }
@@ -161,7 +170,26 @@
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
+    .timeline-tools {
+      padding: 8px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      font-size: 12px;
+    }
+    .timeline-status { margin: 4px 0 0; color: var(--muted); }
+    .timeline-status:empty { display: none; }
+    .delivery-issues { margin-bottom: 6px; }
+    .delivery-issues summary { cursor: pointer; color: var(--text); }
+    .delivery-issues ul {
+      margin: 6px 0;
+      padding-left: 24px;
+      max-height: min(28vh, 240px);
+      overflow: auto;
+      overflow-wrap: anywhere;
+    }
+    .delivery-issues li { margin: 4px 0; color: var(--muted); }
     .toggle-btn {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -362,11 +390,21 @@
         <div id="viewSub" class="topbar-sub">Showing all direct, fan-out, and channel messages</div>
       </div>
       <div class="topbar-actions">
+        <button id="markOperatorRead" class="toggle-btn" type="button">Mark operator inbox read</button>
+        <button id="markViewRead" class="toggle-btn" type="button" hidden>Mark view read</button>
         <button id="autoScrollBtn" class="toggle-btn active" title="Toggle automatic scroll to bottom">Auto-scroll: ON</button>
         <button id="pauseBtn" class="toggle-btn active" title="Pause or unpause native agent push wakeups">Pushes: Active</button>
       </div>
     </header>
 
+    <div id="timelineTools" class="timeline-tools" hidden>
+      <details id="deliveryIssues" class="delivery-issues" hidden>
+        <summary id="deliveryIssuesSummary">Delivery issues</summary>
+        <ul id="deliveryIssuesList"></ul>
+      </details>
+      <button id="loadOlder" class="toggle-btn" type="button" hidden>Load older messages</button>
+      <div id="timelineStatus" class="timeline-status" role="status"></div>
+    </div>
     <section id="stream" class="stream"></section>
 
     <footer class="composer">
@@ -445,6 +483,9 @@
       agents: [],
       channels: [],
       messages: [],
+      hasMoreMessages: false,
+      historyLoaded: false,
+      stuckDeliveries: [],
       filterType: "all",
       filterId: null,
       replyToId: null,
@@ -469,6 +510,14 @@
     const autoScrollBtnEl = document.getElementById("autoScrollBtn");
     const pauseBtnEl = document.getElementById("pauseBtn");
     const newChannelBtnEl = document.getElementById("newChannelBtn");
+    const markOperatorReadEl = document.getElementById("markOperatorRead");
+    const markViewReadEl = document.getElementById("markViewRead");
+    const timelineToolsEl = document.getElementById("timelineTools");
+    const deliveryIssuesEl = document.getElementById("deliveryIssues");
+    const deliveryIssuesSummaryEl = document.getElementById("deliveryIssuesSummary");
+    const deliveryIssuesListEl = document.getElementById("deliveryIssuesList");
+    const loadOlderEl = document.getElementById("loadOlder");
+    const timelineStatusEl = document.getElementById("timelineStatus");
     const renameDialogEl = document.getElementById("renameDialog");
     const renameFormEl = document.getElementById("renameForm");
     const renameTitleEl = document.getElementById("renameTitle");
@@ -479,6 +528,7 @@
     const renameErrorEl = document.getElementById("renameError");
     const renameCancelEl = document.getElementById("renameCancel");
     const renameSaveEl = document.getElementById("renameSave");
+    let latestStateRequest = 0;
 
     async function apiFetch(path, opts = {}) {
       const headers = Object.assign({}, opts.headers || {}, {
@@ -613,12 +663,22 @@
 
     function renderViewHeading() {
       const { filterType: type, filterId: id } = state;
+      markViewReadEl.hidden = type === "all";
+      markViewReadEl.textContent = type === "channel" ? "Mark channel read" : "Mark agent inbox read";
+      markViewReadEl.title = type === "channel"
+        ? "Mark this channel read for the operator"
+        : "Mark the entire inbox read for " + id;
+      const operator = state.agents.find(agent => agent.id === "user");
+      const operatorUnread = operator?.unreadCount || 0;
+      const operatorPassive = operator?.passiveUnreadCount || 0;
+      markOperatorReadEl.title = operatorUnread + " unread · " + operatorPassive + " passive";
+
       const workspace = type === "channel" && state.channels.find(c => c.id === id)?.workspace;
       viewSubEl.classList.toggle("workspace-path", Boolean(workspace));
       viewSubEl.title = workspace || "";
       if (type === "all") {
         viewTitleEl.textContent = "All Activity (Firehose)";
-        viewSubEl.textContent = "Showing all direct, fan-out, and channel messages";
+        viewSubEl.textContent = "Operator inbox · " + operatorUnread + " unread · " + operatorPassive + " passive";
       } else if (type === "agent") {
         viewTitleEl.textContent = "Conversation with " + id;
         viewSubEl.textContent = "Showing DMs and fan-outs involving " + id;
@@ -663,18 +723,24 @@
         row.className = "nav-row";
         const nameSpan = document.createElement("span");
         nameSpan.textContent = a.displayName + " (" + a.id + ")";
+        nameSpan.className = "nav-agent-name";
+        nameSpan.title = nameSpan.textContent;
         row.appendChild(nameSpan);
 
         const rightDiv = document.createElement("div");
-        rightDiv.style.display = "flex";
-        rightDiv.style.gap = "4px";
-        rightDiv.style.alignItems = "center";
+        rightDiv.className = "nav-agent-badges";
 
         if (a.unreadCount > 0) {
           const ub = document.createElement("span");
           ub.className = "unread-badge";
-          ub.textContent = String(a.unreadCount);
+          ub.textContent = a.unreadCount + " unread";
           rightDiv.appendChild(ub);
+        }
+        if (a.passiveUnreadCount > 0) {
+          const badge = document.createElement("span");
+          badge.className = "unread-badge passive-badge";
+          badge.textContent = a.passiveUnreadCount + " passive";
+          rightDiv.appendChild(badge);
         }
 
         const tb = document.createElement("span");
@@ -686,11 +752,14 @@
         const sub = document.createElement("div");
         sub.className = "nav-sub";
         const statusSpan = document.createElement("span");
-        statusSpan.textContent = [
+        const statuses = [
           a.bound ? "bound" : "unbound",
           a.nativeStatus || "offline",
           "push:" + (a.pushCapability || "none"),
-        ].join(" \u00b7 ");
+        ];
+        if (a.heldCount > 0) statuses.push(a.heldCount + " held");
+        if (a.unknownCount > 0) statuses.push(a.unknownCount + " unconfirmed");
+        statusSpan.textContent = statuses.join(" \u00b7 ");
         sub.appendChild(statusSpan);
 
         const renameBtn = document.createElement("button");
@@ -787,8 +856,9 @@
       }
     }
 
-    function renderStream(forceScrollIfEnabled = false) {
+    function renderStream(forceScrollIfEnabled = false, preserveViewport = false) {
       const prevScrollTop = streamEl.scrollTop;
+      const prevScrollHeight = streamEl.scrollHeight;
       streamEl.textContent = "";
       const filtered = state.messages.filter(m => {
         if (state.filterType === "all") return true;
@@ -905,7 +975,9 @@
       const hasNewMessages = maxSeq > state.lastRenderedSeq;
       state.lastRenderedSeq = maxSeq;
 
-      if (state.autoScroll && (hasNewMessages || forceScrollIfEnabled)) {
+      if (preserveViewport) {
+        streamEl.scrollTop = prevScrollTop + streamEl.scrollHeight - prevScrollHeight;
+      } else if (state.autoScroll && (hasNewMessages || forceScrollIfEnabled)) {
         streamEl.scrollTop = streamEl.scrollHeight;
       } else {
         streamEl.scrollTop = prevScrollTop;
@@ -975,16 +1047,110 @@
       }
     });
 
+    function setTimelineStatus(message) {
+      timelineStatusEl.textContent = message;
+      timelineToolsEl.hidden = !state.hasMoreMessages && state.stuckDeliveries.length === 0 && !message;
+    }
+
+    function formatDeliveryAge(createdAt) {
+      const minutes = Math.max(0, Math.floor((Date.now() - createdAt) / 60000));
+      if (minutes === 0) return "just now";
+      if (minutes < 60) return minutes + "m old";
+      const hours = Math.floor(minutes / 60);
+      if (hours < 24) return hours + "h old";
+      return Math.floor(hours / 24) + "d old";
+    }
+
+    function renderTimelineTools() {
+      const issues = state.stuckDeliveries;
+      deliveryIssuesEl.hidden = issues.length === 0;
+      deliveryIssuesSummaryEl.textContent = "Delivery issues (" + issues.length + ")";
+      deliveryIssuesListEl.textContent = "";
+      for (const delivery of issues) {
+        const item = document.createElement("li");
+        const status = delivery.status === "unknown" ? "Unconfirmed" : delivery.hold_reason ? "Held" : delivery.status;
+        const details = [delivery.recipient_id, status, formatDeliveryAge(delivery.created_at)];
+        if (delivery.hold_reason) details.push(delivery.hold_reason.replaceAll("_", " "));
+        if (delivery.hold_count > 0) details.push("held " + delivery.hold_count + "×");
+        item.textContent = details.join(" · ");
+        if (delivery.last_error) item.title = delivery.last_error;
+        deliveryIssuesListEl.appendChild(item);
+      }
+      loadOlderEl.hidden = !state.hasMoreMessages;
+      setTimelineStatus(timelineStatusEl.textContent);
+    }
+
+    function mergeMessages(current, incoming) {
+      const messages = new Map(current.map(message => [message.seq, message]));
+      for (const message of incoming) messages.set(message.seq, message);
+      return Array.from(messages.values()).sort((left, right) => left.seq - right.seq);
+    }
+
+    loadOlderEl.addEventListener("click", async () => {
+      const beforeSeq = state.messages[0]?.seq;
+      if (!Number.isInteger(beforeSeq) || loadOlderEl.disabled) return;
+      loadOlderEl.disabled = true;
+      setTimelineStatus("");
+      try {
+        const page = await apiFetch("/api/ui/state?before_seq=" + beforeSeq);
+        state.messages = mergeMessages(state.messages, page.messages || []);
+        state.historyLoaded = true;
+        state.hasMoreMessages = Boolean(page.hasMoreMessages);
+        renderTimelineTools();
+        renderStream(false, true);
+      } catch (err) {
+        setTimelineStatus("Could not load older messages. " + (err.message || err));
+      } finally {
+        loadOlderEl.disabled = false;
+      }
+    });
+
+    async function markRead(agentId, channelId) {
+      if (markOperatorReadEl.disabled) return;
+      markOperatorReadEl.disabled = true;
+      markViewReadEl.disabled = true;
+      setTimelineStatus("");
+      try {
+        const result = await apiFetch("/api/messages/mark-read", {
+          method: "POST",
+          body: JSON.stringify({ agent_id: agentId, channel_id: channelId, include_passive: true }),
+        });
+        const count = result.acked;
+        setTimelineStatus(count === 1 ? "Marked 1 message read." : "Marked " + count + " messages read.");
+        await refreshState();
+      } catch (err) {
+        setTimelineStatus("Could not mark messages read. " + (err.message || err));
+      } finally {
+        markOperatorReadEl.disabled = false;
+        markViewReadEl.disabled = false;
+      }
+    }
+
+    markOperatorReadEl.addEventListener("click", () => markRead("user"));
+    markViewReadEl.addEventListener("click", () => {
+      if (state.filterType === "channel") return markRead("user", state.filterId);
+      if (state.filterType === "agent") return markRead(state.filterId);
+    });
+
     async function refreshState() {
+      const request = ++latestStateRequest;
       try {
         const data = await apiFetch("/api/ui/state");
+        if (request !== latestStateRequest) return;
         state.paused = Boolean(data.paused);
         state.agents = data.agents || [];
         state.channels = data.channels || [];
-        state.messages = data.messages || [];
+        state.stuckDeliveries = data.stuckDeliveries || [];
+        if (state.historyLoaded) {
+          state.messages = mergeMessages(state.messages, data.messages || []);
+        } else {
+          state.messages = data.messages || [];
+          state.hasMoreMessages = Boolean(data.hasMoreMessages);
+        }
         updatePauseButton();
         renderViewHeading();
         renderSidebar();
+        renderTimelineTools();
         renderStream(false);
       } catch (err) {
         console.error("Failed to refresh UI state:", err);

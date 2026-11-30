@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ../scripts/agy-hook.mjs",
+        "command": "sh -c 'if [ -f scripts/agy-hook.mjs ]; then exec node scripts/agy-hook.mjs; elif [ -f ../scripts/agy-hook.mjs ]; then exec node ../scripts/agy-hook.mjs; fi'",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ../scripts/agy-hook.mjs",
+        "command": "sh -c 'if [ -f scripts/agy-hook.mjs ]; then exec node scripts/agy-hook.mjs; elif [ -f ../scripts/agy-hook.mjs ]; then exec node ../scripts/agy-hook.mjs; fi'",
         "timeout": 5
       }
     ]

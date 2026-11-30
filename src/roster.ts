@@ -254,6 +254,17 @@ export class RosterManager {
     this.savePersistedAgyCredentials()
   }
 
+  /**
+   * Forgets a handle's cached Antigravity credentials (in memory and in agy-creds.json, rewritten 0600).
+   * Used when the cached language-server address is unreachable so dispatch stops retrying a dead port.
+   */
+  clearPrivateAgyCredentials(agentId: string): boolean {
+    const key = agentId.toLowerCase()
+    const existed = this.privateAgyCredentials.delete(key)
+    if (existed) this.savePersistedAgyCredentials()
+    return existed
+  }
+
   getPrivateAgyCredentials(agentId: string): PrivateAgyCredentials | null {
     return this.privateAgyCredentials.get(agentId.toLowerCase()) ?? null
   }
@@ -338,7 +349,9 @@ export class RosterManager {
         params.tool,
         verifiedPid.pid,
         verifiedPid.processStartedAt,
-        now
+        now,
+        // Codex MCP servers can share a process identity across folders, so scope provisional lookups to the folder.
+        params.tool === 'codex' ? canonCwd : undefined
       )
       if (
         pidSess &&

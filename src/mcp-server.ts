@@ -180,6 +180,15 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     return json
   }
 
+  let lastRegisterError: string | null = null
+  function noteRegisterOutcome(error: string | null): void {
+    if (error === lastRegisterError) return
+    lastRegisterError = error
+    // stderr only: stdout belongs to the MCP stdio transport.
+    if (error) console.error(`[turnbus-mcp] registration failed: ${error}`)
+    else console.error('[turnbus-mcp] registration recovered')
+  }
+
   async function registerAndBind(isHeartbeat = false): Promise<void> {
     let nativeSessionId: string | null = null
     let endpointKey: string | null = null
@@ -199,10 +208,10 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     } else if (tool === 'codex') {
       nativeSessionId =
         process.env.CODEX_THREAD_ID ?? process.env.CODEX_SESSION_ID ?? rememberedNativeSessionId ?? null
-      const codexParentStat = readProcStat(process.ppid)
-      if (codexParentStat) {
-        processStartedAt = codexParentStat.starttime
-      }
+      // Identify this session by the MCP server process itself. Its parent is the shared codex app-server,
+      // which would make every session look like one process.
+      pid = process.pid
+      processStartedAt = readProcStat(process.pid)?.starttime ?? null
     } else if (tool === 'agy') {
       nativeSessionId =
         rememberedNativeSessionId ??
@@ -235,6 +244,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         issueSessionToken: true,
       })
       if (reg?.ok !== false) {
+        noteRegisterOutcome(null)
         initialCredsSent = true
         const boundNativeId =
           typeof reg?.session?.native_session_id === 'string' && !reg.session.native_session_id.startsWith('pid:')
@@ -258,10 +268,13 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
             })
           )
         }
-      } else if (!resolvedSessionId) {
-        resolvedAgentId = `${tool}-unbound-${randomUUID().slice(0, 6)}`
+      } else {
+        noteRegisterOutcome(String(reg?.conflict ?? reg?.error ?? 'registration rejected'))
+        if (!resolvedSessionId) resolvedAgentId = `${tool}-unbound-${randomUUID().slice(0, 6)}`
       }
-    } catch {}
+    } catch (err: any) {
+      noteRegisterOutcome(err?.message ?? String(err))
+    }
   }
 
   const mcp = new Server(
@@ -284,6 +297,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   )
 
   let wsClient: WebSocket | null = null
+  let consecutiveAuthRejections = 0
   function connectDaemonWs(): void {
     const wsUrl = daemonUrl.replace(/^http/, 'ws') + '/ws'
     try {
@@ -305,6 +319,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       ws.on('message', async raw => {
         try {
           const msg = JSON.parse(raw.toString())
+          if (msg.type === 'auth_ok') consecutiveAuthRejections = 0
           if (msg.type === 'claude_channel_push' && msg.requestId && msg.payload) {
             try {
               await mcp.notification({
@@ -325,9 +340,18 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           }
         } catch {}
       })
-      ws.on('close', () => {
+      ws.on('close', code => {
         wsClient = null
-        setTimeout(connectDaemonWs, 3000).unref?.()
+        // 1008 = the daemon rejected our credentials. Reconnecting with the same token would loop forever,
+        // so drop it and let the next open re-register. Repeated rejections back off (3s, 6s, ... 60s) so a
+        // session the daemon can never verify does not hammer it.
+        let delayMs = 3000
+        if (code === 1008) {
+          sessionToken = null
+          delayMs = Math.min(3000 * 2 ** consecutiveAuthRejections, 60_000)
+          consecutiveAuthRejections++
+        }
+        setTimeout(connectDaemonWs, delayMs).unref?.()
       })
       ws.on('error', () => {})
     } catch {
@@ -617,6 +641,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
                   tool,
                   workspaceCwd,
                   sessionId: resolvedSessionId,
+                  lastRegisterError,
                   status: me ?? null,
                 },
                 null,

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { startTurnBusDaemon } from '../src/daemon.ts'
 import { TurnBusDB } from '../src/db.ts'
 import { RosterManager } from '../src/roster.ts'
+import WebSocket from 'ws'
 
 /**
  * Contract under test (agreed in #turnbus with agy-turnbus):
@@ -675,17 +676,85 @@ describe('multi-session: codex thread claiming never guesses', () => {
     }
   }
   const sessionOf = (db: TurnBusDB, id: string) => db.getCurrentSession(id)?.native_session_id ?? null
+  // An agent only competes for a loaded thread when something proves it is running right now: a live provisional
+  // `pid:` session (process verified by the daemon) or an authenticated adapter socket.
+  const aliveProcs = (...pids: number[]) => new Set(pids.map(p => `${p}:77`))
+  const liveProvisional = (db: TurnBusDB, id: string, cwd: string, pid: number) =>
+    db.bindAgentSession({
+      agentId: id,
+      endpointKey: 'codex:local',
+      nativeSessionId: `pid:${pid}:77`,
+      workspace: cwd,
+      pid,
+      processStartedAt: '77',
+    })
 
   test('1 thread + 1 unbound agent: claimed (existing behavior preserved)', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c1-'))
     cleanups.push(stateDir)
     const cwd = ws('codex', 'one')
-    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-1', cwd }]))
+    const daemon = startDaemon(stateDir, aliveProcs(9001), codexRpcWith([{ id: 'th-1', cwd }]))
     try {
       daemon.db.upsertAgent({ id: 'codex-one', tool: 'codex', workspace: cwd })
+      liveProvisional(daemon.db, 'codex-one', cwd, 9001)
       await daemon.dispatcher.reconcileCodexBindings()
       expect(sessionOf(daemon.db, 'codex-one')).toBe('th-1')
     } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('1 thread + 1 agent with no live evidence (no process, no socket): never bound', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c1b-'))
+    cleanups.push(stateDir)
+    const cwd = ws('codex', 'one-stale')
+    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-1', cwd }]))
+    try {
+      daemon.db.upsertAgent({ id: 'codex-stale', tool: 'codex', workspace: cwd })
+      await daemon.dispatcher.reconcileCodexBindings()
+      expect(sessionOf(daemon.db, 'codex-stale')).toBeNull()
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('a provisional session whose process is dead is not live evidence', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c1c-'))
+    cleanups.push(stateDir)
+    const cwd = ws('codex', 'one-dead')
+    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-1', cwd }])) // pid 9003 is not alive
+    try {
+      daemon.db.upsertAgent({ id: 'codex-dead', tool: 'codex', workspace: cwd })
+      liveProvisional(daemon.db, 'codex-dead', cwd, 9003)
+      await daemon.dispatcher.reconcileCodexBindings()
+      expect(sessionOf(daemon.db, 'codex-dead')).toBe('pid:9003:77')
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('an authenticated adapter socket counts as live evidence for an agent with no session', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c1d-'))
+    cleanups.push(stateDir)
+    const cwd = ws('codex', 'one-socket')
+    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-1', cwd }]))
+    daemon.db.upsertAgent({ id: 'codex-socket', tool: 'codex', workspace: cwd })
+    const sock = new WebSocket(`ws://127.0.0.1:${daemon.port}/ws`, { headers: { Host: `127.0.0.1:${daemon.port}` } })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sock.on('open', () =>
+          sock.send(JSON.stringify({ type: 'auth_adapter', token: daemon.auth.agentToken, agentId: 'codex-socket' }))
+        )
+        sock.on('message', raw => {
+          if (JSON.parse(raw.toString()).type === 'auth_ok') resolve()
+        })
+        sock.on('error', reject)
+        setTimeout(() => reject(new Error('adapter auth timed out')), 4000)
+      })
+      await daemon.dispatcher.reconcileCodexBindings()
+      expect(sessionOf(daemon.db, 'codex-socket')).toBe('th-1')
+    } finally {
+      sock.close()
       await daemon.stop()
     }
   })
@@ -694,13 +763,15 @@ describe('multi-session: codex thread claiming never guesses', () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c2-'))
     cleanups.push(stateDir)
     const cwd = ws('codex', 'two')
-    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-a', cwd }, { id: 'th-b', cwd }]))
+    const daemon = startDaemon(stateDir, aliveProcs(9011, 9012), codexRpcWith([{ id: 'th-a', cwd }, { id: 'th-b', cwd }]))
     try {
       daemon.db.upsertAgent({ id: 'codex-two', tool: 'codex', workspace: cwd })
       daemon.db.upsertAgent({ id: 'codex-two-abc123', tool: 'codex', workspace: cwd })
+      liveProvisional(daemon.db, 'codex-two', cwd, 9011)
+      liveProvisional(daemon.db, 'codex-two-abc123', cwd, 9012)
       await daemon.dispatcher.reconcileCodexBindings()
-      expect(sessionOf(daemon.db, 'codex-two')).toBeNull()
-      expect(sessionOf(daemon.db, 'codex-two-abc123')).toBeNull()
+      expect(sessionOf(daemon.db, 'codex-two')).toBe('pid:9011:77')
+      expect(sessionOf(daemon.db, 'codex-two-abc123')).toBe('pid:9012:77')
     } finally {
       await daemon.stop()
     }
@@ -710,13 +781,15 @@ describe('multi-session: codex thread claiming never guesses', () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c3-'))
     cleanups.push(stateDir)
     const cwd = ws('codex', 'three')
-    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-only', cwd }]))
+    const daemon = startDaemon(stateDir, aliveProcs(9021, 9022), codexRpcWith([{ id: 'th-only', cwd }]))
     try {
       daemon.db.upsertAgent({ id: 'codex-three', tool: 'codex', workspace: cwd })
       daemon.db.upsertAgent({ id: 'codex-three-def456', tool: 'codex', workspace: cwd })
+      liveProvisional(daemon.db, 'codex-three', cwd, 9021)
+      liveProvisional(daemon.db, 'codex-three-def456', cwd, 9022)
       await daemon.dispatcher.reconcileCodexBindings()
-      expect(sessionOf(daemon.db, 'codex-three')).toBeNull()
-      expect(sessionOf(daemon.db, 'codex-three-def456')).toBeNull()
+      expect(sessionOf(daemon.db, 'codex-three')).toBe('pid:9021:77')
+      expect(sessionOf(daemon.db, 'codex-three-def456')).toBe('pid:9022:77')
     } finally {
       await daemon.stop()
     }
@@ -726,11 +799,12 @@ describe('multi-session: codex thread claiming never guesses', () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'tb-multi-c4-'))
     cleanups.push(stateDir)
     const cwd = ws('codex', 'four')
-    const daemon = startDaemon(stateDir, new Set(), codexRpcWith([{ id: 'th-1', cwd }, { id: 'th-2', cwd }]))
+    const daemon = startDaemon(stateDir, aliveProcs(9032), codexRpcWith([{ id: 'th-1', cwd }, { id: 'th-2', cwd }]))
     try {
       daemon.db.upsertAgent({ id: 'codex-four', tool: 'codex', workspace: cwd })
       daemon.db.upsertAgent({ id: 'codex-four-123abc', tool: 'codex', workspace: cwd })
       daemon.db.bindAgentSession({ agentId: 'codex-four', endpointKey: 'codex:local', nativeSessionId: 'th-1', workspace: cwd })
+      liveProvisional(daemon.db, 'codex-four-123abc', cwd, 9032)
       await daemon.dispatcher.reconcileCodexBindings()
       expect(sessionOf(daemon.db, 'codex-four')).toBe('th-1')
       expect(sessionOf(daemon.db, 'codex-four-123abc')).toBe('th-2')

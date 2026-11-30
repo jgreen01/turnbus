@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, relative, resolve } from 'node:path'
 import { ensureStateDir } from './auth.ts'
@@ -68,6 +68,9 @@ export interface DeliveryRecord {
   acked_at: number | null
   ack_source: string | null
   last_error: string | null
+  hold_reason: string | null
+  hold_count: number
+  last_hold_at: number | null
 }
 
 export interface ClaimedDelivery {
@@ -81,6 +84,10 @@ export interface ClaimedDelivery {
 export const MAX_MESSAGE_BYTES = 256 * 1024
 export const DEFAULT_SESSION_LEASE_MS = 60_000
 export const MAX_PUSH_ATTEMPTS = 5
+const DAY_MS = 24 * 60 * 60 * 1000
+const UNREAD_DELIVERY_STATUSES = "('queued', 'pushed', 'failed', 'unknown')"
+const PASSIVE_DELIVERY = `d.wake_required = 0 AND m.channel_id IS NOT NULL
+  AND d.hold_reason IS NULL AND d.status = 'queued'`
 
 export function canonicalizePath(inputPath: string | null | undefined): string | null {
   if (!inputPath) return null
@@ -199,6 +206,11 @@ export class TurnBusDB {
     }
     this.db = new Database(dbPath, { create: true })
     this.initSchema(options.seedDefaultChannel !== false)
+    if (dbPath !== ':memory:') {
+      for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { chmodSync(path, 0o600) } catch {}
+      }
+    }
   }
 
   private initSchema(seedDefaultChannel: boolean): void {
@@ -328,6 +340,9 @@ export class TurnBusDB {
         acked_at INTEGER,
         ack_source TEXT,
         last_error TEXT,
+        hold_reason TEXT,
+        hold_count INTEGER NOT NULL DEFAULT 0,
+        last_hold_at INTEGER,
         UNIQUE(message_id, recipient_id)
       );
 
@@ -374,6 +389,13 @@ export class TurnBusDB {
     try {
       this.db.exec(`ALTER TABLE channels ADD COLUMN workspace TEXT`)
     } catch {}
+    this.db.transaction(() => {
+      const columns = this.db.query<{ name: string }, []>('PRAGMA table_info(deliveries)').all()
+      const names = new Set(columns.map(column => column.name))
+      if (!names.has('hold_reason')) this.db.exec('ALTER TABLE deliveries ADD COLUMN hold_reason TEXT')
+      if (!names.has('hold_count')) this.db.exec('ALTER TABLE deliveries ADD COLUMN hold_count INTEGER NOT NULL DEFAULT 0')
+      if (!names.has('last_hold_at')) this.db.exec('ALTER TABLE deliveries ADD COLUMN last_hold_at INTEGER')
+    }).immediate()
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_workspace
         ON channels(workspace) WHERE workspace IS NOT NULL
@@ -678,7 +700,7 @@ export class TurnBusDB {
 
   syncWorkspaceChannels(
     agentId: string,
-    options: { workspace?: string | null; announce?: boolean; now?: number } = {}
+    options: { workspace?: string | null; announce?: boolean; now?: number; excludeExpiredSessions?: boolean } = {}
   ): {
     created: string[]
     joined: Array<{ channelId: string; agentId: string }>
@@ -756,8 +778,16 @@ export class TurnBusDB {
         tryAutoJoin(ownChan.id, ownChan.workspace, handle)
 
         const allAgents = this.db
-          .query(`SELECT id, workspace FROM agents WHERE tool != 'user' AND workspace IS NOT NULL ORDER BY id ASC`)
-          .all() as Array<{ id: string; workspace: string }>
+          .query(`
+            SELECT a.id, a.workspace FROM agents a
+            WHERE a.tool != 'user' AND a.workspace IS NOT NULL
+              AND (? = 0 OR NOT EXISTS (
+                SELECT 1 FROM agent_sessions s
+                WHERE s.agent_id = a.id AND s.is_current = 1 AND s.lease_expires_at <= ?
+              ))
+            ORDER BY a.id ASC
+          `)
+          .all(Number(options.excludeExpiredSessions === true), now) as Array<{ id: string; workspace: string }>
         for (const a of allAgents) {
           if (a.id === handle) continue
           if (isSameOrSubpath(a.workspace, ownChan.workspace).match) {
@@ -994,10 +1024,13 @@ export class TurnBusDB {
     return tx()
   }
 
-  setSessionTokenHash(agentId: string, tokenHash: string | null): void {
-    this.db
-      .query(`UPDATE agent_sessions SET session_token_hash = ? WHERE agent_id = ? AND is_current = 1`)
-      .run(tokenHash, agentId.toLowerCase())
+  setSessionTokenHash(agentId: string, tokenHash: string | null, now = Date.now()): boolean {
+    return this.db
+      .query(`
+        UPDATE agent_sessions SET session_token_hash = ?
+        WHERE agent_id = ? AND is_current = 1 AND lease_expires_at > ?
+      `)
+      .run(tokenHash, agentId.toLowerCase(), now).changes > 0
   }
 
   findCurrentSessionByTokenHash(tokenHash: string, now = Date.now()): AgentSessionRecord | null {
@@ -1021,9 +1054,10 @@ export class TurnBusDB {
     tool: Exclude<ToolType, 'user'>,
     pid: number,
     processStartedAt: string,
-    now = Date.now()
+    now = Date.now(),
+    workspace?: string | null
   ): AgentSessionRecord | null {
-    const row = this.db
+    const rows = this.db
       .query(`
         SELECT s.*
         FROM agent_sessions s
@@ -1033,10 +1067,12 @@ export class TurnBusDB {
           AND s.process_started_at = ?
           AND s.is_current = 1
           AND s.lease_expires_at > ?
-        LIMIT 1
+        ORDER BY s.last_seen_at DESC, s.id ASC
       `)
-      .get(tool, pid, String(processStartedAt), now) as AgentSessionRecord | null
-    return row ?? null
+      .all(tool, pid, String(processStartedAt), now) as AgentSessionRecord[]
+    if (workspace === undefined) return rows[0] ?? null
+    const canonWorkspace = canonicalizePath(workspace)
+    return rows.find(row => canonicalizePath(row.workspace) === canonWorkspace) ?? null
   }
 
   getAgentProcessClaim(
@@ -1208,13 +1244,7 @@ export class TurnBusDB {
       }
 
       if (resolvedReplyTo) {
-        this.db.query(`
-          UPDATE deliveries
-          SET status = 'acked',
-              acked_at = COALESCE(acked_at, ?),
-              ack_source = COALESCE(ack_source, 'correlated_reply')
-          WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
-        `).run(now, resolvedReplyTo, senderId)
+        this.ackMessages(senderId, [resolvedReplyTo], 'correlated_reply', now)
       }
 
       let waitId: string | null = null
@@ -1421,7 +1451,10 @@ export class TurnBusDB {
               SET status = 'acked',
                   active_claim_token = NULL,
                   acked_at = COALESCE(acked_at, ?),
-                  ack_source = COALESCE(ack_source, 'fanout_collect')
+                  ack_source = COALESCE(ack_source, 'fanout_collect'),
+                  hold_reason = NULL,
+                  hold_count = 0,
+                  last_hold_at = NULL
               WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushing', 'pushed', 'failed', 'unknown')
             `).run(now, replyRow.id, fanout.sender_id)
             this.db.query(`
@@ -1497,7 +1530,10 @@ export class TurnBusDB {
         SET status = 'acked',
             active_claim_token = NULL,
             acked_at = ?,
-            ack_source = 'inline_wait_return'
+            ack_source = 'inline_wait_return',
+            hold_reason = NULL,
+            hold_count = 0,
+            last_hold_at = NULL
         WHERE message_id = ? AND recipient_id = ?
       `).run(now, wait.reply_id, wait.caller_agent_id)
     })
@@ -1640,24 +1676,35 @@ export class TurnBusDB {
     const now = params.now ?? Date.now()
     const tx = this.db.transaction(() => {
       const d = this.db.query('SELECT * FROM deliveries WHERE id = ?').get(params.deliveryId) as DeliveryRecord | null
-      if (!d || d.active_claim_token !== params.claimToken) return d
+      if (!d) return null
+      const ownsClaim = d.active_claim_token === params.claimToken
+      const holdReason =
+        params.holdInInbox && params.outcome === 'definitely_not_accepted' ? params.stage ?? 'held' : null
 
-      this.db.query(`
-        UPDATE delivery_attempts
-        SET outcome = ?,
-            stage = COALESCE(?, stage),
-            native_receipt = COALESCE(?, native_receipt),
-            error = ?,
-            ended_at = ?
-        WHERE claim_token = ?
-      `).run(
-        params.outcome,
-        params.stage ?? null,
-        params.nativeReceipt ? JSON.stringify(params.nativeReceipt) : null,
-        params.error ?? null,
-        now,
-        params.claimToken
-      )
+      if (ownsClaim && holdReason !== null && holdReason === d.hold_reason) {
+        this.db.query(`
+          DELETE FROM delivery_attempts WHERE delivery_id = ? AND claim_token = ? AND outcome = 'in_progress'
+        `).run(d.id, params.claimToken)
+      } else {
+        this.db.query(`
+          UPDATE delivery_attempts
+          SET outcome = ?,
+              stage = COALESCE(?, stage),
+              native_receipt = COALESCE(?, native_receipt),
+              error = ?,
+              ended_at = ?
+          WHERE delivery_id = ? AND claim_token = ? AND outcome = 'in_progress'
+        `).run(
+          params.outcome,
+          holdReason ?? params.stage ?? null,
+          params.nativeReceipt ? JSON.stringify(params.nativeReceipt) : null,
+          params.error ?? null,
+          now,
+          d.id,
+          params.claimToken
+        )
+      }
+      if (!ownsClaim) return d
 
       if (params.outcome === 'accepted') {
         this.db.query(`
@@ -1665,7 +1712,10 @@ export class TurnBusDB {
           SET status = 'pushed',
               active_claim_token = NULL,
               pushed_at = ?,
-              last_error = NULL
+              last_error = NULL,
+              hold_reason = NULL,
+              hold_count = 0,
+              last_hold_at = NULL
           WHERE id = ? AND active_claim_token = ?
         `).run(now, params.deliveryId, params.claimToken)
       } else if (params.outcome === 'unknown') {
@@ -1673,10 +1723,13 @@ export class TurnBusDB {
           UPDATE deliveries
           SET status = 'unknown',
               active_claim_token = NULL,
-              last_error = ?
+              last_error = ?,
+              hold_reason = NULL,
+              hold_count = 0,
+              last_hold_at = NULL
           WHERE id = ? AND active_claim_token = ?
         `).run(params.error ?? 'Ambiguous transport outcome after request sent', params.deliveryId, params.claimToken)
-      } else if (params.holdInInbox) {
+      } else if (holdReason !== null) {
         const revertedCount = Math.max(0, d.attempt_count - 1)
         const nextWake = params.disableWake ? 0 : d.wake_required
         const retryAt = params.disableWake ? null : now + (params.retryDelayMs ?? 15_000)
@@ -1687,9 +1740,12 @@ export class TurnBusDB {
               attempt_count = ?,
               active_claim_token = NULL,
               next_retry_at = ?,
-              last_error = ?
+              last_error = ?,
+              hold_reason = ?,
+              hold_count = hold_count + 1,
+              last_hold_at = ?
           WHERE id = ? AND active_claim_token = ?
-        `).run(nextWake, revertedCount, retryAt, params.error ?? null, params.deliveryId, params.claimToken)
+        `).run(nextWake, revertedCount, retryAt, params.error ?? null, holdReason, now, params.deliveryId, params.claimToken)
       } else {
         const exhausted = d.attempt_count >= MAX_PUSH_ATTEMPTS && (params.retryDelayMs ?? 5000) > 0
         const nextStatus: DeliveryStatus = exhausted ? 'failed' : 'queued'
@@ -1699,7 +1755,10 @@ export class TurnBusDB {
           SET status = ?,
               active_claim_token = NULL,
               next_retry_at = ?,
-              last_error = ?
+              last_error = ?,
+              hold_reason = NULL,
+              hold_count = 0,
+              last_hold_at = NULL
           WHERE id = ? AND active_claim_token = ?
         `).run(nextStatus, retryAt, params.error ?? null, params.deliveryId, params.claimToken)
       }
@@ -1707,6 +1766,101 @@ export class TurnBusDB {
       return this.db.query('SELECT * FROM deliveries WHERE id = ?').get(params.deliveryId) as DeliveryRecord
     })
     return tx()
+  }
+
+  wakeHeldDeliveries(recipientId?: string, now = Date.now()): number {
+    const recipient = recipientId?.toLowerCase() ?? null
+    return this.db.query(`
+      UPDATE deliveries SET next_retry_at = ?
+      WHERE status = 'queued' AND hold_reason IS NOT NULL
+        AND (? IS NULL OR recipient_id = ?)
+    `).run(now, recipient, recipient).changes
+  }
+
+  recoverInterruptedDeliveries(now = Date.now()): { requeued: number; markedUnknown: number; expiredWaits: number } {
+    return this.db.transaction(() => {
+      const requeued = this.db.query(`
+        UPDATE deliveries AS d
+        SET status = 'queued',
+            attempt_count = CASE WHEN active_claim_token LIKE 'wait_reserve:%' THEN attempt_count
+                                 ELSE max(0, attempt_count - 1) END,
+            active_claim_token = NULL,
+            next_retry_at = ?
+        WHERE status = 'pushing' AND (
+          EXISTS (
+            SELECT 1 FROM delivery_attempts a
+            WHERE a.delivery_id = d.id AND a.claim_token = d.active_claim_token
+              AND a.stage = 'claimed' AND a.outcome = 'in_progress'
+          ) OR EXISTS (
+            SELECT 1 FROM reply_waits w
+            WHERE d.active_claim_token = 'wait_reserve:' || w.id AND w.status = 'reserved'
+              AND w.reply_id = d.message_id AND w.caller_agent_id = d.recipient_id
+          )
+        )
+      `).run(now).changes
+      const markedUnknown = this.db.query(`
+        UPDATE deliveries
+        SET status = 'unknown', active_claim_token = NULL, next_retry_at = NULL,
+            last_error = 'Daemon stopped before delivery was confirmed',
+            hold_reason = NULL, hold_count = 0, last_hold_at = NULL
+        WHERE status = 'pushing'
+      `).run().changes
+      this.db.query(`
+        UPDATE delivery_attempts
+        SET outcome = CASE WHEN stage = 'claimed' THEN 'definitely_not_accepted' ELSE 'unknown' END,
+            ended_at = ?, error = 'Daemon stopped before delivery was confirmed'
+        WHERE outcome = 'in_progress'
+      `).run(now)
+      const expiredWaits = this.db.query(`
+        UPDATE reply_waits SET status = 'expired' WHERE status IN ('waiting', 'reserved', 'returning')
+      `).run().changes
+      return { requeued, markedUnknown, expiredWaits }
+    }).immediate()
+  }
+
+  runMaintenance(options: {
+    now?: number
+    attemptRetentionMs?: number
+    maxAttemptsPerDelivery?: number
+    sessionRetentionMs?: number
+    staleAgentRetentionMs?: number
+    checkpointWal?: boolean
+  } = {}): { prunedAttempts: number; prunedSessions: number; prunedAgents: number } {
+    const now = options.now ?? Date.now()
+    const result = this.db.transaction(() => {
+      let prunedAttempts = this.db.query(`
+        DELETE FROM delivery_attempts
+        WHERE outcome != 'in_progress' AND COALESCE(ended_at, started_at) < ?
+      `).run(now - (options.attemptRetentionMs ?? 7 * DAY_MS)).changes
+      prunedAttempts += this.db.query(`
+        DELETE FROM delivery_attempts WHERE id IN (
+          SELECT id FROM (
+            SELECT id, ROW_NUMBER() OVER (
+              PARTITION BY delivery_id ORDER BY COALESCE(ended_at, started_at) DESC, id DESC
+            ) AS position
+            FROM delivery_attempts WHERE outcome != 'in_progress'
+          ) WHERE position > ?
+        )
+      `).run(Math.max(0, options.maxAttemptsPerDelivery ?? 20)).changes
+      const prunedSessions = this.db.query(`
+        DELETE FROM agent_sessions WHERE is_current = 0 AND last_seen_at < ?
+      `).run(now - (options.sessionRetentionMs ?? 7 * DAY_MS)).changes
+      const prunedAgents = this.db.query(`
+        DELETE FROM agents AS a WHERE a.tool != 'user' AND a.updated_at < ?
+          AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender_id = a.id OR m.recipient_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM workspace_rules r WHERE r.handle = a.id)
+          AND NOT EXISTS (SELECT 1 FROM fanouts f WHERE f.sender_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM reply_waits w WHERE w.caller_agent_id = a.id OR w.expected_replier_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM message_revisions r WHERE r.editor_id = a.id)
+        RETURNING id
+      `).all(now - (options.staleAgentRetentionMs ?? 30 * DAY_MS)).length
+      return { prunedAttempts, prunedSessions, prunedAgents }
+    }).immediate()
+
+    if (options.checkpointWal) this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    return result
   }
 
   // ===========================================================================
@@ -1729,7 +1883,7 @@ export class TurnBusDB {
     const tx = this.db.transaction(() => {
       const statuses =
         params.includeUnknown !== false
-          ? `('queued', 'pushed', 'failed', 'unknown')`
+          ? UNREAD_DELIVERY_STATUSES
           : `('queued', 'pushed', 'failed')`
       let sql = `
         SELECT d.id as d_id
@@ -1759,8 +1913,11 @@ export class TurnBusDB {
             UPDATE deliveries
             SET status = 'acked',
                 acked_at = COALESCE(acked_at, ?),
-                ack_source = COALESCE(ack_source, ?)
-            WHERE id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
+                ack_source = COALESCE(ack_source, ?),
+                hold_reason = NULL,
+                hold_count = 0,
+                last_hold_at = NULL
+            WHERE id = ? AND status IN ${UNREAD_DELIVERY_STATUSES}
           `).run(now, params.ackSource ?? 'inbox_read', d_id)
         }
         const deliv = this.db.query('SELECT * FROM deliveries WHERE id = ?').get(d_id) as DeliveryRecord
@@ -1782,14 +1939,79 @@ export class TurnBusDB {
           UPDATE deliveries
           SET status = 'acked',
               acked_at = COALESCE(acked_at, ?),
-              ack_source = COALESCE(ack_source, ?)
-          WHERE recipient_id = ? AND message_id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
+              ack_source = COALESCE(ack_source, ?),
+              hold_reason = NULL,
+              hold_count = 0,
+              last_hold_at = NULL
+          WHERE recipient_id = ? AND message_id = ? AND status IN ${UNREAD_DELIVERY_STATUSES}
         `).run(now, ackSource, rec, mId)
         count += res.changes
       }
     })
     tx()
     return count
+  }
+
+  ackAllUnread(agentId: string, options: { channelId?: string; includePassive?: boolean; now?: number } = {}): number {
+    const recipient = normalizeHandle(agentId)
+    const channel = options.channelId === undefined ? null : normalizeChannelId(options.channelId)
+    return this.db.query(`
+      UPDATE deliveries AS d
+      SET status = 'acked', acked_at = COALESCE(acked_at, ?), ack_source = COALESCE(ack_source, 'mark_read'),
+          hold_reason = NULL, hold_count = 0, last_hold_at = NULL
+      FROM messages m
+      WHERE m.id = d.message_id AND d.recipient_id = ? AND d.status IN ${UNREAD_DELIVERY_STATUSES}
+        AND (? IS NULL OR m.channel_id = ?) AND (? = 1 OR NOT (${PASSIVE_DELIVERY}))
+    `).run(options.now ?? Date.now(), recipient, channel, channel, Number(options.includePassive === true)).changes
+  }
+
+  getUnreadCounts(agentId: string): { actionable: number; passive: number; total: number; held: number; unknown: number } {
+    const counts = this.db.query<{
+      passive: number; total: number; held: number; unknown: number
+    }, [string]>(`
+      SELECT COUNT(*) AS total,
+             COUNT(*) FILTER (WHERE ${PASSIVE_DELIVERY}) AS passive,
+             COUNT(*) FILTER (WHERE d.hold_reason IS NOT NULL) AS held,
+             COUNT(*) FILTER (WHERE d.status = 'unknown') AS unknown
+      FROM deliveries d JOIN messages m ON m.id = d.message_id
+      WHERE d.recipient_id = ? AND d.status IN ${UNREAD_DELIVERY_STATUSES}
+    `).get(normalizeHandle(agentId))!
+    return { actionable: counts.total - counts.passive, ...counts }
+  }
+
+  getStuckDeliveries(limit = 50): Array<{
+    id: string
+    message_id: string
+    recipient_id: string
+    status: string
+    hold_reason: string | null
+    hold_count: number
+    last_hold_at: number | null
+    last_error: string | null
+    created_at: number
+  }> {
+    return this.db.query<
+      ReturnType<TurnBusDB['getStuckDeliveries']>[number], [number]
+    >(`
+      SELECT CAST(d.id AS TEXT) AS id, d.message_id, d.recipient_id, d.status,
+             d.hold_reason, d.hold_count, d.last_hold_at, d.last_error, m.created_at
+      FROM deliveries d JOIN messages m ON m.id = d.message_id
+      WHERE d.status IN ('unknown', 'failed') OR (d.status = 'queued' AND d.hold_reason IS NOT NULL)
+      ORDER BY CASE d.status WHEN 'unknown' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, d.id ASC
+      LIMIT ?
+    `).all(Math.min(500, Math.max(0, Math.trunc(limit))))
+  }
+
+  getRecentMessages(limit = 120, beforeSeq?: number): { messages: MessageRecord[]; hasMore: boolean } {
+    const pageSize = Math.min(500, Math.max(1, Math.trunc(limit)))
+    const rows = beforeSeq === undefined
+      ? this.db.query<MessageRecord, [number]>(`SELECT * FROM messages ORDER BY seq DESC LIMIT ?`).all(pageSize + 1)
+      : this.db.query<MessageRecord, [number, number]>(`
+          SELECT * FROM messages WHERE seq < ? ORDER BY seq DESC LIMIT ?
+        `).all(beforeSeq, pageSize + 1)
+    const hasMore = rows.length > pageSize
+    if (hasMore) rows.pop()
+    return { messages: rows.reverse(), hasMore }
   }
 
   // ===========================================================================
@@ -1893,6 +2115,8 @@ export class TurnBusDB {
         now
       )
 
+      if (params.replyToId) this.ackMessages(senderId, [params.replyToId], 'correlated_reply', now)
+
       const deliveries: DeliveryRecord[] = []
       for (const [memberId, wakeMode] of memberMap.entries()) {
         if (memberId === senderId) continue
@@ -1972,15 +2196,7 @@ export class TurnBusDB {
       const rows = forwardCursor ? rawRows : rawRows.reverse()
 
       if (params.ackReturnedForCaller && callerId !== 'user' && rows.length > 0) {
-        for (const msg of rows) {
-          this.db.query(`
-            UPDATE deliveries
-            SET status = 'acked',
-                acked_at = COALESCE(acked_at, ?),
-                ack_source = COALESCE(ack_source, 'channel_read')
-            WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
-          `).run(now, msg.id, callerId)
-        }
+        this.ackMessages(callerId, rows.map(message => message.id), 'channel_read', now)
       }
 
       return rows

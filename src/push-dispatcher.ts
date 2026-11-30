@@ -18,6 +18,7 @@ export interface PushDispatcherDeps {
   agyRunner?: AgyCommandRunner
   maxWakesPerMinute?: number
   maxAgentReplyDepth?: number
+  hasLiveConnection?: (agentId: string) => boolean
   onDeliveryStateChange?: (deliveryId: number, messageId: string, recipientId: string, status: string) => void
 }
 
@@ -28,14 +29,17 @@ const HOLD_STAGES = new Set([
   'thread_not_loaded_after_steer',
   'blocked_on_approval_or_input',
 ])
+const HOLD_RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000]
+const AGY_LS_UNREACHABLE = /\b(dial tcp|Unavailable|ECONNREFUSED|connection refused)\b|\b(?:LS|language server)\b.{0,60}\bunreachable\b|\bunreachable\b.{0,60}\b(?:LS|language server)\b/i
 
 export class PushDispatcher {
   private readonly deps: PushDispatcherDeps
   private readonly activeRecipientLocks = new Set<string>()
+  private readonly pendingHeldWakes = new Set<string>()
   private readonly recipientWakeHistory = new Map<string, number[]>()
   private readonly inFlightTasks = new Set<Promise<unknown>>()
   private lastCodexMcpReloadAt = 0
-  private stopped = false
+  private acceptingNewWork = true
   public paused = false
 
   constructor(deps: PushDispatcherDeps) {
@@ -43,7 +47,7 @@ export class PushDispatcher {
   }
 
   async shutdown(): Promise<void> {
-    this.stopped = true
+    this.acceptingNewWork = false
     if (this.inFlightTasks.size > 0) {
       await Promise.allSettled(Array.from(this.inFlightTasks))
     }
@@ -128,17 +132,17 @@ export class PushDispatcher {
     return candidates.length === 1 ? candidates[0] : null
   }
 
-  private hasRealActiveCodexSession(agentId: string): boolean {
+  private isLiveUnboundCodexAgent(agentId: string): boolean {
     const sess = this.deps.db.getCurrentSession(agentId)
-    if (!this.deps.roster.isSessionActive(sess)) return false
-    return !sess!.native_session_id.startsWith('pid:')
+    if (sess && this.deps.roster.isSessionActive(sess)) return sess.native_session_id.startsWith('pid:')
+    return this.deps.hasLiveConnection?.(agentId) === true
   }
 
   async claimUnboundCodexThread(
     workspaceCwd: string | null | undefined,
     selfAgentId?: string | null
   ): Promise<DiscoveredCodexThread | null> {
-    if (this.stopped || !workspaceCwd) return null
+    if (!this.acceptingNewWork || !workspaceCwd) return null
     const canonWs = canonicalizePath(workspaceCwd)
     if (!canonWs) return null
 
@@ -150,7 +154,7 @@ export class PushDispatcher {
         if (selfAgentId && a.id === selfAgentId.toLowerCase()) return false
         const aWs = canonicalizePath(a.workspace)
         if (!aWs || !(isSameOrSubpath(aWs, canonWs).match || isSameOrSubpath(canonWs, aWs).match)) return false
-        return !this.hasRealActiveCodexSession(a.id)
+        return this.isLiveUnboundCodexAgent(a.id)
       })
     if (otherUnboundInWs.length > 0) return null
 
@@ -160,12 +164,12 @@ export class PushDispatcher {
     } catch {
       return null
     }
-    if (this.stopped) return null
+    if (!this.acceptingNewWork) return null
     return this.findUnclaimedCodexThreadForWorkspace(threads, canonWs, selfAgentId)
   }
 
   async reconcileCodexBindings(): Promise<void> {
-    if (this.stopped) return
+    if (!this.acceptingNewWork) return
     return this.trackTask(this.reconcileCodexBindingsImpl())
   }
 
@@ -176,14 +180,14 @@ export class PushDispatcher {
     } catch {
       return
     }
-    if (this.stopped) return
+    if (!this.acceptingNewWork) return
 
     if (!this.deps.codexRpc && threads.length > 0 && Date.now() - this.lastCodexMcpReloadAt > 60_000) {
       try {
         const { codexControlRpc } = await import('./adapters/codex.ts')
         let needsReload = false
         for (const t of threads) {
-          if (this.stopped) return
+          if (!this.acceptingNewWork) return
           const st = await codexControlRpc('mcpServerStatus/list', { threadId: t.threadId }, { timeoutMs: 2500 })
           const servers = Array.isArray(st?.result?.data) ? st.result.data : []
           const busEntry = servers.find((s: any) => s?.name === 'turnbus')
@@ -192,17 +196,17 @@ export class PushDispatcher {
             break
           }
         }
-        if (needsReload && !this.stopped) {
+        if (needsReload && this.acceptingNewWork) {
           this.lastCodexMcpReloadAt = Date.now()
           await codexControlRpc('config/mcpServer/reload', {}, { timeoutMs: 5000 })
         }
       } catch {}
     }
-    if (this.stopped) return
+    if (!this.acceptingNewWork) return
 
     const codexAgents = this.deps.db.listAgents().filter(a => a.tool === 'codex')
     for (const agent of codexAgents) {
-      if (this.stopped) return
+      if (!this.acceptingNewWork) return
       try {
         const currentSess = this.deps.db.getCurrentSession(agent.id)
         if (currentSess) {
@@ -223,45 +227,60 @@ export class PushDispatcher {
           }
         }
 
-        if (agent.workspace) {
+        if (agent.workspace && this.isLiveUnboundCodexAgent(agent.id)) {
           const canonWs = canonicalizePath(agent.workspace)
           if (!canonWs) continue
           const unboundInSameWs = codexAgents.filter(other => {
             if (!other.workspace) return false
             const oWs = canonicalizePath(other.workspace)
             if (!oWs || !(isSameOrSubpath(oWs, canonWs).match || isSameOrSubpath(canonWs, oWs).match)) return false
-            return !this.hasRealActiveCodexSession(other.id)
+            return this.isLiveUnboundCodexAgent(other.id)
           })
           if (unboundInSameWs.length !== 1) continue
 
           const matched = this.findUnclaimedCodexThreadForWorkspace(threads, canonWs, agent.id)
           if (matched) {
             const cur = this.deps.db.getCurrentSession(agent.id)
-            this.deps.db.bindAgentSession({
+            const binding = this.deps.db.bindAgentSession({
               agentId: agent.id,
               endpointKey: matched.endpointKey,
               nativeSessionId: matched.threadId,
               workspace: matched.cwd || agent.workspace,
+              pid: cur?.pid,
+              processStartedAt: cur?.process_started_at,
               nativeStatus: matched.statusType,
               capabilities: {
                 push: 'codex_control',
                 activeFlags: matched.activeFlags,
               },
               allowRebind: Boolean(cur && cur.native_session_id.startsWith('pid:')),
+              sessionTokenHash: cur?.session_token_hash,
+              connectionEpoch: cur?.connection_epoch,
             })
+            if (binding.ok) this.wakeHeldForRecipient(agent.id)
           }
         }
       } catch {}
     }
   }
 
+  wakeHeldForRecipient(recipientId?: string): void {
+    if (!this.acceptingNewWork) return
+    const target = recipientId?.toLowerCase()
+    for (const active of this.activeRecipientLocks) {
+      if (target === undefined || target === active) this.pendingHeldWakes.add(active)
+    }
+    this.deps.db.wakeHeldDeliveries(target)
+    void this.dispatchPending(target)
+  }
+
   async dispatchPending(recipientId?: string): Promise<number> {
-    if (this.stopped || this.paused) return 0
+    if (!this.acceptingNewWork || this.paused) return 0
     return this.trackTask(this.dispatchPendingImpl(recipientId))
   }
 
   private async dispatchPendingImpl(recipientId?: string): Promise<number> {
-    if (this.stopped || this.paused) return 0
+    if (!this.acceptingNewWork || this.paused) return 0
     const targets = recipientId
       ? [recipientId.toLowerCase()]
       : this.deps.db
@@ -272,11 +291,11 @@ export class PushDispatcher {
     let processedCount = 0
     await Promise.all(
       targets.map(async target => {
-        if (this.stopped || this.paused || this.activeRecipientLocks.has(target)) return
+        if (!this.acceptingNewWork || this.paused || this.activeRecipientLocks.has(target)) return
         this.activeRecipientLocks.add(target)
         try {
           for (let step = 0; step < 5; step++) {
-            if (this.stopped || this.paused) break
+            if (!this.acceptingNewWork || this.paused) break
             const claimed = this.deps.db.claimDeliveriesForDispatch({
               recipientId: target,
               limit: 1,
@@ -285,6 +304,7 @@ export class PushDispatcher {
             if (claimed.length === 0) break
             await this.dispatchOne(claimed[0])
             processedCount++
+            if (this.pendingHeldWakes.delete(target)) this.deps.db.wakeHeldDeliveries(target)
           }
         } finally {
           this.activeRecipientLocks.delete(target)
@@ -297,21 +317,21 @@ export class PushDispatcher {
   private holdInInbox(
     item: ClaimedDelivery,
     stage: string,
-    retryDelayMs: number,
     error?: string,
     disableWake = false
   ): void {
-    if (this.stopped) return
-    this.deps.db.completeDeliveryAttempt({
+    const delay = HOLD_RETRY_DELAYS_MS[Math.min(item.delivery.hold_count, HOLD_RETRY_DELAYS_MS.length - 1)]
+    const updated = this.deps.db.completeDeliveryAttempt({
       deliveryId: item.delivery.id,
       claimToken: item.claimToken,
       outcome: 'definitely_not_accepted',
       stage,
       error: error ?? null,
-      retryDelayMs,
+      retryDelayMs: stage === 'session_superseded_before_send' ? 0 : delay,
       holdInInbox: true,
       disableWake,
     })
+    this.deps.onDeliveryStateChange?.(item.delivery.id, item.message.id, item.delivery.recipient_id, updated?.status ?? 'queued')
   }
 
   private finishAttempt(
@@ -324,9 +344,11 @@ export class PushDispatcher {
       error?: string
     }
   ): void {
-    if (this.stopped) return
-    const isHoldStage = res.outcome === 'definitely_not_accepted' && HOLD_STAGES.has(res.stage)
-    if (!isHoldStage) {
+    if (res.outcome === 'definitely_not_accepted' && HOLD_STAGES.has(res.stage)) {
+      this.holdInInbox(item, res.stage, res.error)
+      return
+    }
+    if (res.outcome === 'accepted' || res.outcome === 'unknown') {
       this.recordWake(recipientId)
     }
     const updated = this.deps.db.completeDeliveryAttempt({
@@ -337,7 +359,6 @@ export class PushDispatcher {
       nativeReceipt: res.receipt,
       error: res.error ?? null,
       retryDelayMs: res.outcome === 'definitely_not_accepted' ? 15_000 : null,
-      holdInInbox: isHoldStage,
     })
     this.deps.onDeliveryStateChange?.(
       item.delivery.id,
@@ -348,15 +369,14 @@ export class PushDispatcher {
   }
 
   private async dispatchOne(item: ClaimedDelivery): Promise<void> {
-    if (this.stopped) return
     if (this.paused) {
-      this.holdInInbox(item, 'dispatcher_paused', 15_000, 'Push dispatcher is paused; message held in inbox')
+      this.holdInInbox(item, 'dispatcher_paused', 'Push dispatcher is paused; message held in inbox')
       return
     }
 
     const agent = this.deps.db.getAgent(item.delivery.recipient_id)
     if (!agent || agent.tool === 'user') {
-      this.holdInInbox(item, 'no_push_for_user', 60_000, undefined, true)
+      this.holdInInbox(item, 'no_push_for_user', undefined, true)
       return
     }
 
@@ -364,7 +384,6 @@ export class PushDispatcher {
       this.holdInInbox(
         item,
         'agent_chain_depth_exceeded',
-        60_000,
         `Agent-only reply chain depth exceeded max (${this.deps.maxAgentReplyDepth ?? 10}); held in inbox`,
         true
       )
@@ -375,13 +394,13 @@ export class PushDispatcher {
       this.holdInInbox(
         item,
         'wake_rate_limited',
-        30_000,
         `Wake rate limit exceeded for '${agent.id}' (>${this.deps.maxWakesPerMinute ?? 15} wakes/min); held in inbox`
       )
       return
     }
 
     if (agent.tool === 'claude') {
+      this.deps.db.checkpointAttemptStage({ claimToken: item.claimToken, stage: 'claude_sending' })
       const res = await deliverToClaudeChannel({
         recipientId: agent.id,
         message: item.message,
@@ -403,7 +422,6 @@ export class PushDispatcher {
         this.holdInInbox(
           item,
           'session_superseded_before_send',
-          0,
           `Codex agent '${agent.id}' rebound to a newer session before send started`
         )
         return
@@ -412,14 +430,12 @@ export class PushDispatcher {
       let session = latestSession ?? item.session
       if (!session) {
         await this.reconcileCodexBindings()
-        if (this.stopped) return
         session = this.deps.db.getCurrentSession(agent.id)
       }
       if (!session || !session.native_session_id || session.native_session_id.startsWith('pid:')) {
         this.holdInInbox(
           item,
           'codex_unbound',
-          15_000,
           `Codex agent '${agent.id}' has no bound loaded thread; message held in durable inbox`
         )
         return
@@ -431,7 +447,6 @@ export class PushDispatcher {
         nativeClientMessageId: item.nativeClientMessageId,
         rpc: this.deps.codexRpc,
         onStageCheckpoint: (stage, receipt) => {
-          if (this.stopped) return
           this.deps.db.checkpointAttemptStage({
             claimToken: item.claimToken,
             stage,
@@ -454,16 +469,23 @@ export class PushDispatcher {
         this.holdInInbox(
           item,
           'agy_credential_session_mismatch',
-          15_000,
           `Antigravity credentials conversationId (${creds.conversationId}) does not match bound session (${currentSession.native_session_id})`
         )
         return
       }
+      if (creds) this.deps.db.checkpointAttemptStage({ claimToken: item.claimToken, stage: 'agentapi_sending' })
       const res = await deliverToAgyConversation({
         creds,
         message: item.message,
         runner: this.deps.agyRunner,
       })
+      if (creds && res.outcome === 'definitely_not_accepted' && AGY_LS_UNREACHABLE.test(res.error ?? '')) {
+        if (this.deps.roster.getPrivateAgyCredentials(agent.id) === creds) {
+          this.deps.roster.clearPrivateAgyCredentials(agent.id)
+        }
+        this.holdInInbox(item, 'missing_agy_credentials', res.error)
+        return
+      }
       this.finishAttempt(item, agent.id, res)
     }
   }

@@ -15,6 +15,7 @@ import {
   validateLoopbackHostAndOrigin,
 } from './auth.ts'
 import {
+  AgentSessionRecord,
   canonicalizePath,
   isSameOrSubpath,
   MessageRecord,
@@ -55,6 +56,8 @@ export interface DaemonOptions {
   procRoot?: string
   isProcessAlive?: (pid: number, processStartedAt: string) => boolean
   reconcileIntervalMs?: number
+  /** How often retention/WAL maintenance runs inside the reconcile loop (default 10 minutes). */
+  maintenanceIntervalMs?: number
   maxWakesPerMinute?: number
   maxAgentReplyDepth?: number
 }
@@ -149,7 +152,11 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     if (existingAgent.tool !== 'user' && existingAgent.workspace) {
       const canon = canonicalizePath(existingAgent.workspace)
       if (canon) {
-        db.syncWorkspaceChannels(existingAgent.id, { workspace: canon, announce: false })
+        db.syncWorkspaceChannels(existingAgent.id, {
+          workspace: canon,
+          announce: false,
+          excludeExpiredSessions: true,
+        })
         syncedAgentWorkspaces.set(existingAgent.id, canon)
       }
     }
@@ -254,6 +261,17 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     return { ok: true, callerId }
   }
 
+  // What makes a session "the same binding" for wake purposes. Lease timestamps, connection epochs and the
+  // reconcile loop's extra capability fields change on every heartbeat, so only the identity and push mode count.
+  const bindingSignature = (s: AgentSessionRecord | null): string | null => {
+    if (!s) return null
+    let push = ''
+    try {
+      push = String(JSON.parse(s.capabilities || '{}').push ?? '')
+    } catch {}
+    return [s.id, s.generation, s.native_session_id, s.endpoint_key, push].join('|')
+  }
+
   const notifyUiStateChanged = () => {
     const frame = JSON.stringify({ type: 'state_changed', ts: Date.now() })
     for (const ws of uiSockets) {
@@ -307,6 +325,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     agyRunner: options.agyRunner,
     maxWakesPerMinute: options.maxWakesPerMinute,
     maxAgentReplyDepth: options.maxAgentReplyDepth,
+    hasLiveConnection: agentId => Boolean(getActiveAdapterSocket(agentId)),
     onDeliveryStateChange: (_deliveryId, _messageId, recipientId) => {
       events.emit(`inbox:${recipientId}`)
       notifyUiStateChanged()
@@ -316,12 +335,41 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
   let stopping = false
   let inFlightReconcile: Promise<void> | null = null
 
+  // Deliveries left 'pushing' by a previous process are resolved before any new dispatch happens.
+  try {
+    db.recoverInterruptedDeliveries()
+  } catch (err: any) {
+    console.error(`[turnbus] startup delivery recovery failed: ${err?.message ?? err}`)
+  }
+
+  const maintenanceIntervalMs = options.maintenanceIntervalMs ?? 10 * 60_000
+  let lastMaintenanceAt = 0
+  const runMaintenanceIfDue = () => {
+    const now = Date.now()
+    if (now - lastMaintenanceAt < maintenanceIntervalMs) return
+    lastMaintenanceAt = now
+    try {
+      db.runMaintenance({ checkpointWal: true })
+    } catch (err: any) {
+      console.error(`[turnbus] maintenance failed: ${err?.message ?? err}`)
+    }
+  }
+
+  const boundAgentIds = () =>
+    new Set(
+      db
+        .listAgents()
+        .filter(a => a.tool !== 'user' && db.getCurrentSession(a.id))
+        .map(a => a.id)
+    )
+
   const runReconciliation = async () => {
     if (stopping) return
     if (inFlightReconcile) return inFlightReconcile
     const p = (async () => {
       try {
         if (stopping) return
+        const boundBefore = boundAgentIds()
         db.expireStaleLeases()
         await dispatcher.reconcileCodexBindings()
         if (stopping) return
@@ -352,31 +400,48 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         }
         for (const a of db.listAgents().filter(ag => ag.tool === 'agy')) {
           if (stopping) return
+          // The last known session row, even if its lease already lapsed: that is where the process identity lives.
+          const lastSess = db.db
+            .query(`SELECT * FROM agent_sessions WHERE agent_id = ? AND is_current = 1 LIMIT 1`)
+            .get(a.id) as AgentSessionRecord | null
           const ws = getActiveAdapterSocket(a.id)
+          const processAlive = Boolean(
+            lastSess?.pid && lastSess.process_started_at && roster.isProcessAlive(lastSess.pid, lastSess.process_started_at)
+          )
+          // Cached credentials alone never prove the agent is still running: renew only with a live
+          // connection or a verified live process.
+          if (!ws && !processAlive) continue
           const agyCreds = roster.getPrivateAgyCredentials(a.id)
-          const curSess = db.getCurrentSession(a.id)
-          const nativeSessionId = agyCreds?.conversationId ?? curSess?.native_session_id ?? null
-          if (nativeSessionId && (ws || agyCreds)) {
+          const nativeSessionId = agyCreds?.conversationId ?? lastSess?.native_session_id ?? null
+          if (nativeSessionId) {
             db.bindAgentSession({
               agentId: a.id,
               endpointKey: 'agy:local',
               nativeSessionId,
-              workspace: curSess?.workspace ?? a.workspace,
+              workspace: lastSess?.workspace ?? a.workspace,
+              pid: lastSess?.pid ?? null,
+              processStartedAt: lastSess?.process_started_at ?? null,
               nativeStatus: 'online',
               capabilities: { push: agyCreds ? 'agentapi' : 'none' },
               pushConfig: agyCreds ? { lsAddress: agyCreds.lsAddress } : {},
             })
           }
         }
+        // Whoever became reachable during this pass gets their held deliveries retried now, not at the next backoff.
+        for (const id of boundAgentIds()) {
+          if (!boundBefore.has(id)) dispatcher.wakeHeldForRecipient(id)
+        }
+        runMaintenanceIfDue()
         if (!stopping) {
           await dispatcher.dispatchPending()
         }
       } catch {}
     })()
-    inFlightReconcile = p.finally(() => {
-      if (inFlightReconcile === p) inFlightReconcile = null
+    const pending: Promise<void> = p.finally(() => {
+      if (inFlightReconcile === pending) inFlightReconcile = null
     })
-    return inFlightReconcile
+    inFlightReconcile = pending
+    return pending
   }
 
   const reconcileIntervalMs = options.reconcileIntervalMs ?? 5000
@@ -399,11 +464,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         pushCapability = roster.getPrivateAgyCredentials(a.id) ? 'agentapi' : 'none'
       }
 
-      const unreadRow = db.db
-        .query(
-          `SELECT COUNT(*) as c FROM deliveries WHERE recipient_id = ? AND status IN ('queued','pushed','failed','unknown')`
-        )
-        .get(a.id) as { c: number }
+      const unread = db.getUnreadCounts(a.id)
 
       let parsedAliases: string[] = []
       try {
@@ -421,7 +482,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         nativeSessionId: sess?.native_session_id ?? null,
         nativeStatus: isBound ? sess!.native_status : 'offline',
         pushCapability,
-        unreadCount: unreadRow?.c ?? 0,
+        unreadCount: unread.actionable,
+        passiveUnreadCount: unread.passive,
+        heldCount: unread.held,
+        unknownCount: unread.unknown,
         lastSeenAt: sess?.last_seen_at ?? null,
       }
     })
@@ -622,6 +686,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
       const existingAgyCreds = body.tool === 'agy' ? roster.getPrivateAgyCredentials(resolved.agentId) : null
       const currentBoundSess = db.getCurrentSession(resolved.agentId)
+      const bindingBefore = bindingSignature(currentBoundSess)
       const isHandleBound = hasActiveBoundSession(resolved.agentId)
       const hasMatchingHandleToken =
         authRes.role === 'ui' || matchesHandleSessionToken(resolved.agentId, providedHeaderTok)
@@ -740,6 +805,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }
 
       const bindOk = bindResult ? bindResult.ok : true
+      let credentialsChanged = false
       if (
         bindOk &&
         body.tool === 'agy' &&
@@ -748,6 +814,11 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         effectiveNativeSessionId &&
         !effectiveNativeSessionId.startsWith('pid:')
       ) {
+        credentialsChanged =
+          !existingAgyCreds ||
+          existingAgyCreds.conversationId !== effectiveNativeSessionId ||
+          existingAgyCreds.lsAddress !== body.lsAddress ||
+          existingAgyCreds.csrfToken !== body.csrfToken
         roster.setPrivateAgyCredentials(resolved.agentId, {
           conversationId: effectiveNativeSessionId,
           lsAddress: body.lsAddress,
@@ -820,7 +891,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }
 
       notifyUiStateChanged()
-      if (bindOk) void dispatcher.dispatchPending(resolved.agentId)
+      // Heartbeats re-register every ~25s; only a real transition may cut a hold's backoff short.
+      if (bindOk && (bindingSignature(db.getCurrentSession(resolved.agentId)) !== bindingBefore || credentialsChanged)) {
+        dispatcher.wakeHeldForRecipient(resolved.agentId)
+      }
 
       return Response.json({
         ok: bindOk,
@@ -1144,6 +1218,32 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       return Response.json({ ok: true, acked_count: count })
     },
 
+    'POST /api/messages/mark-read': async (req, _url, authRes) => {
+      const body = await readJsonBody<{
+        caller_id?: string
+        agent_id?: string
+        channel_id?: string
+        include_passive?: boolean
+      }>(req)
+      const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
+      if (!callerCheck.ok) {
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+      }
+      const requested = body.agent_id?.trim().toLowerCase()
+      if (authRes.role !== 'ui' && requested && requested !== callerCheck.callerId) {
+        return Response.json({ error: "Only the operator may mark another agent's messages read" }, { status: 403 })
+      }
+      const target = authRes.role === 'ui' ? requested || callerCheck.callerId : callerCheck.callerId
+      if (!db.getAgent(target)) {
+        return Response.json({ error: `Unknown agent handle: '${target}'` }, { status: 404 })
+      }
+      const channelId = body.channel_id ? normalizeChannelId(body.channel_id) : undefined
+      const acked = db.ackAllUnread(target, { channelId, includePassive: Boolean(body.include_passive) })
+      events.emit(`inbox:${target}`)
+      notifyUiStateChanged()
+      return Response.json({ ok: true, acked })
+    },
+
     'GET /api/messages/lookup': (req, url, authRes) => {
       const rawId = url.searchParams.get('id')
       if (!rawId) return Response.json({ error: 'Missing id' }, { status: 400 })
@@ -1364,16 +1464,20 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       return Response.json({ ok: true, channel: body.channel, messages })
     },
 
-    'GET /api/ui/state': (_req, _url, authRes) => {
+    'GET /api/ui/state': (_req, url, authRes) => {
       if (authRes.role !== 'ui') {
         return Response.json({ error: 'UI token required for firehose view' }, { status: 403 })
       }
+      const rawLimit = Number(url.searchParams.get('limit') ?? 120)
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 500) : 120
+      const rawBefore = url.searchParams.get('before_seq')
+      const beforeSeq =
+        rawBefore !== null && rawBefore !== '' && Number.isFinite(Number(rawBefore)) ? Number(rawBefore) : undefined
+
       const agents = buildAgentRosterSummary()
       const chans = db.listChannels(false)
-      const recentMsgs = (
-        db.db.query('SELECT * FROM messages ORDER BY seq DESC LIMIT 120').all() as MessageRecord[]
-      ).reverse()
-      const enrichedMsgs = recentMsgs.map(m => {
+      const page = db.getRecentMessages(limit, beforeSeq)
+      const enrichedMsgs = page.messages.map(m => {
         const delivs = db.db
           .query('SELECT recipient_id, status, last_error FROM deliveries WHERE message_id = ?')
           .all(m.id)
@@ -1384,6 +1488,8 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         agents,
         channels: chans,
         messages: enrichedMsgs,
+        hasMoreMessages: page.hasMore,
+        stuckDeliveries: db.getStuckDeliveries(),
       })
     },
 
@@ -1395,7 +1501,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       dispatcher.paused = Boolean(body.paused)
       notifyUiStateChanged()
       if (!dispatcher.paused) {
-        void dispatcher.dispatchPending()
+        dispatcher.wakeHeldForRecipient()
       }
       return Response.json({ ok: true, paused: dispatcher.paused })
     },
@@ -1584,6 +1690,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
               wsChannelCapable = hasClaudeChannelServerFlag(liveCmdline, 'turnbus')
             }
           }
+          const priorSockets = Array.from(adapterSockets.get(agentId) ?? [])
+          const hadAdapter = priorSockets.length > 0
+          const hadChannelCapableAdapter = priorSockets.some(s => s.data?.channelCapable)
           ws.data.role = 'adapter'
           ws.data.agentId = agentId
           ws.data.sessionId = msg.sessionId ? String(msg.sessionId) : undefined
@@ -1598,7 +1707,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           sockSet.add(ws)
           ws.send(JSON.stringify({ type: 'auth_ok', role: 'adapter', agentId }))
           notifyUiStateChanged()
-          void dispatcher.dispatchPending(agentId)
+          // The MCP server re-sends auth_adapter after every heartbeat; only the first adapter, or one that newly
+          // makes the agent channel-capable, is news.
+          if (!hadAdapter || (wsChannelCapable && !hadChannelCapableAdapter)) dispatcher.wakeHeldForRecipient(agentId)
           return
         }
 
@@ -1649,7 +1760,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       unauthSockets.clear()
       for (const [, p] of pendingWsPushAcks) {
         clearTimeout(p.timer)
-        p.resolve({ sent: false, ackedByAdapter: false, error: 'Daemon shutting down' })
+        // The frame was already written to the adapter socket, so the recipient may have received it. Report it as
+        // sent-but-unconfirmed (becomes 'unknown') rather than unsent, which would requeue and double-deliver.
+        p.resolve({ sent: true, ackedByAdapter: false, error: 'Daemon shut down before the adapter acknowledged the notification' })
       }
       pendingWsPushAcks.clear()
       if (inFlightReconcile) {
