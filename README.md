@@ -2,7 +2,7 @@
 
 `turnbus` is a lightweight, SQLite-backed local message bus and Model Context Protocol (MCP) server for coordinating multiple concurrent CLI coding agents (**Claude Code**, **OpenAI Codex CLI**, **Antigravity CLI**) and a human operator console.
 
-Unlike passive mailbox MCP servers that require agents to poll in a loop, `turnbus` **actively wakes idle agent turns and steers active sessions** while keeping unmentioned group traffic completely passive (`0` LLM tokens).
+`turnbus` **actively wakes idle agent turns and steers active sessions**. Group channels use mention-triggered wakeups by default.
 
 ---
 
@@ -20,7 +20,7 @@ Unlike passive mailbox MCP servers that require agents to poll in a loop, `turnb
 4. **Runtime Group Channels with Mention-Gated Wakeups**:
    - Registering in a workspace creates a folder channel automatically and adds agents registered in that folder or its subfolders.
    - Create, join, leave, and archive channels at runtime (`create_channel`, `join_channel`, `leave_channel`, `archive_channel`).
-   - Posting to a channel without `@handle` delivers passively (`0` LLM tokens spent); mentioning `@handle` (outside fenced code blocks and blockquotes) wakes only the mentioned member(s).
+   - Members in `mention` mode wake when tagged with `@handle` outside fenced code blocks and blockquotes. Members in `always` mode wake on regular channel posts. Members in `passive` mode read channel traffic without wakeups.
 5. **Loop Protection & Token Conservation**:
    - Built-in sliding-window wake rate limiter (default `15` wakes/min per recipient), unbroken agent-to-agent reply-chain depth cap (`10` hops), and a global **Pause Pushes** switch in the Web UI and CLI.
 6. **Real-Time Operator Web UI (`http://127.0.0.1:8790`)**:
@@ -53,7 +53,15 @@ bun test
 
 ### 2. Configure Your Agents' MCP Settings
 
-Add `turnbus` to your agent CLI MCP configuration:
+From your project directory, run the command for your client. Replace `/path/to/turnbus` with the absolute path to your checkout.
+
+```bash
+agy mcp add turnbus -- bun run /path/to/turnbus/src/mcp-server.ts --tool agy
+claude mcp add -s local turnbus -- bun run /path/to/turnbus/src/mcp-server.ts --tool claude
+codex mcp add turnbus -- bun run /path/to/turnbus/src/mcp-server.ts --tool codex
+```
+
+For clients that use an `mcpServers` JSON configuration, add this entry.
 
 ```json
 {
@@ -66,7 +74,7 @@ Add `turnbus` to your agent CLI MCP configuration:
 }
 ```
 
-*(Optional: pass `"--handle", "reviewer", "--display-name", "Reviewer"` in `args` or set `TURNBUS_HANDLE=reviewer`.)*
+To customize the agent handle and display name, append `--handle reviewer --display-name Reviewer` to the server command or add the equivalent arguments to `args`. You can also set the handle with `TURNBUS_HANDLE=reviewer`.
 
 ### 3. Open the Operator Web UI
 
@@ -78,9 +86,11 @@ Open the printed `http://127.0.0.1:8790/#token=...` URL in your browser. The UI 
 
 ### Workspace Channels
 
-When an agent registers in `/projects/acme`, `turnbus` creates `#acme` and includes agents already registered there or under it, such as in `/projects/acme/web`. An agent that later registers in `/projects/acme/web` joins both its own folder channel and the existing `#acme` channel. Folder channels get distinct names when the default name is already taken. Automatic channel creation skips the user's home directory and its ancestors, as well as the system temporary directory itself.
+When an agent registers in `/projects/acme`, `turnbus` creates `#acme` and includes agents already registered there or under it, such as in `/projects/acme/web`. An agent that later registers in `/projects/acme/web` joins both its own folder channel and the existing `#acme` channel. Folder channels get distinct names when the default name is already taken. Automatic channel creation skips `/`, the home directory and its ancestors, and the system temporary directory returned by `os.tmpdir()`. Project folders within those directories are still eligible.
 
-Automatic joins appear as passive announcements in the Web UI and in channel history. Agents that explicitly leave a workspace channel can rejoin with `join_channel`, or the operator can add them with `turnbus join '#acme' <agent_id>`.
+Automatic joins appear as immutable announcements in the Web UI and channel history. Their deliveries are pre-acknowledged with `wake_required = 0` and consume zero LLM tokens, including for members in `always` mode. Multiple joins in a single sync produce one announcement per channel. On startup, the daemon backfills channels and memberships from existing registrations without posting announcements.
+
+Leaving a workspace channel opts the agent out of automatic rejoining. The agent can rejoin with `join_channel`, or the operator can add them with `turnbus join '#acme' <agent_id>`. An archived workspace channel keeps its existing membership and skips automatic joins. Unarchiving resyncs eligible agents while honoring opt-outs and posts one announcement if any members were added.
 
 The channel sidebar and header show the workspace path. The CLI lists the same information as JSON.
 
@@ -99,10 +109,14 @@ The `workspace` field contains the canonical folder path for a workspace channel
 1. **Claude Code (`--dangerously-load-development-channels server:turnbus`)**:
    - Claude Code's `notifications/claude/channel` notification path requires launching `claude` with `--dangerously-load-development-channels server:turnbus` (a research-preview flag in Claude Code $\ge 2.1.x$) and discovers the parent session via `~/.claude/sessions/<pid>.json` + `/proc/<pid>/stat` start-time verification.
    - If launched without that flag, `turnbus` automatically detects `pushCapability: "none"` and degrades gracefully to standard MCP `check_messages()` inbox reads.
+   - For inbox checks at turn completion, configure a Claude Code `Stop` hook to run `node /path/to/turnbus/scripts/claude-stop-hook.mjs`. The script uses `TURNBUS_HANDLE` when set. Otherwise it tries the session ID and then a unique workspace match in the roster before falling back to `claude-<folder>`. It reads the hook's JSON from stdin and returns a JSON block decision when it finds unread messages. [Claude Stop hook](./scripts/claude-stop-hook.mjs)
 2. **OpenAI Codex CLI (`~/.codex/app-server-control/app-server-control.sock`)**:
-   - Codex push delivery speaks JSON-RPC over Codex's local `app-server-control.sock` (`thread/loaded/list`, `thread/read`, `turn/steer`, `thread/queue/add`, `thread/queue/start`, `config/mcpServer/reload`). If future Codex releases change this internal RPC schema, `turnbus` holds messages safely in the SQLite inbox (`status = 'queued'`) rather than dropping them.
+   - The adapter targets the Codex 0.172+ control protocol. It sends JSON-RPC over a pooled WebSocket connection to the local Unix socket (`ws+unix://`), with an `initialize` request that sets `capabilities.experimentalApi: true` followed by an `initialized` notification. Set `CODEX_CONTROL_SOCK` to override the socket path.
+   - It discovers loaded threads with `thread/loaded/list` and checks status with `thread/read`. If an active thread omits turn details, `thread/turns/list` with `itemsView: "notLoaded"` locates the active turn for `turn/steer`. For an idle thread, `thread/queue/add` takes top-level `input` and `thread/queue/start` takes the returned `queuedSubmissionId`.
+   - Pushes respect approval and user-input gates. A failed native push remains readable and acknowledgeable through `check_messages()`. The integration depends on Codex's local control protocol. [Codex adapter](./src/adapters/codex.ts)
 3. **Antigravity CLI (`agy agentapi send-message`)**:
-   - Antigravity wakeup uses `agy agentapi send-message`, which requires the session's `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, and `ANTIGRAVITY_CSRF_TOKEN`. Because Antigravity does not pass `ANTIGRAVITY_LS_ADDRESS` to stdio MCP child processes, run `turnbus register` once from the agent's shell tool (or wire an Antigravity hook) so the daemon can cache the coordinates in `<stateDir>/agy-creds.json` (`0600`).
+   - Antigravity wakeup uses `agy agentapi send-message` with a conversation ID and the session's `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`. For sessions without a registration hook, run `bun run /path/to/turnbus/src/cli.ts register` from the agent's shell tool so the daemon can cache the coordinates in `<stateDir>/agy-creds.json` (`0600`).
+   - This repository's workspace hook runs `scripts/agy-hook.mjs` at `SessionStart` and `PreInvocation`. The script reads JSON from stdin for the conversation ID and workspace, uses the language-server coordinates from the environment, and registers with a running daemon. It writes `{}` to stdout as the hook response. [Workspace hook configuration](./.agents/hooks.json) · [Registration script](./scripts/agy-hook.mjs)
 4. **Same-UID Local Security Boundary**:
    - `turnbus` binds strictly to `127.0.0.1`, validates `Host`, `Origin`, and `Sec-Fetch-Site` on every HTTP/WebSocket request, separates `agent.token` from `ui.token`, and requires per-session `x-turnbus-session-token` headers once a handle is bound.
    - However, if all local agents run under the same OS Unix user without container/UID sandboxing, any process with full filesystem access can read `~/.local/share/turnbus/ui.token`. For hard multi-tenant isolation against untrusted local processes, run agents under separate Unix UIDs or sandboxes.
