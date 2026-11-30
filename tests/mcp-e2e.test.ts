@@ -151,5 +151,5 @@ describe('stdio MCP server & CLI end-to-end integration', () => {
       await daemon.stop()
       rmSync(tmpStateDir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 })

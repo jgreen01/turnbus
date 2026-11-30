@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
-import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import WebSocket from 'ws'
 import { AttemptOutcome, MessageRecord } from '../db.ts'
 import { formatPeerEnvelopeText } from './claude.ts'
 
@@ -30,6 +30,256 @@ export function getDefaultCodexSocketPath(): string {
   return process.env.CODEX_CONTROL_SOCK ?? join(homedir(), '.codex', 'app-server-control', 'app-server-control.sock')
 }
 
+interface PendingCodexRpc {
+  method: string
+  requestSent: boolean
+  resolve: (val: { result: any; requestSent: boolean }) => void
+  reject: (err: Error & { requestSent?: boolean; rpcErrorCode?: number }) => void
+  timer: Timer
+}
+
+class PooledCodexWsConnection {
+  private readonly socketPath: string
+  private ws: WebSocket | null = null
+  private readyPromise: Promise<WebSocket> | null = null
+  private idleTimer: Timer | null = null
+  private readonly pending = new Map<string, PendingCodexRpc>()
+
+  constructor(socketPath: string) {
+    this.socketPath = socketPath
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    this.clearIdleTimer()
+    if (this.pending.size > 0 || !this.ws) return
+    ;(this.ws as any)._socket?.unref?.()
+    this.idleTimer = setTimeout(() => {
+      if (this.pending.size === 0) {
+        this.close()
+      }
+    }, 5000)
+    this.idleTimer.unref?.()
+  }
+
+  private failAllPending(reason: string): void {
+    for (const [id, p] of this.pending.entries()) {
+      clearTimeout(p.timer)
+      this.pending.delete(id)
+      const err = new Error(reason) as Error & { requestSent?: boolean }
+      err.requestSent = p.requestSent
+      p.reject(err)
+    }
+  }
+
+  close(): void {
+    this.clearIdleTimer()
+    const ws = this.ws
+    this.ws = null
+    this.readyPromise = null
+    if (ws) {
+      try {
+        ws.close()
+      } catch {}
+    }
+    this.failAllPending('Codex WebSocket control connection closed')
+  }
+
+  private async ensureReady(timeoutMs: number): Promise<WebSocket> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.clearIdleTimer()
+      ;(this.ws as any)._socket?.ref?.()
+      return this.ws
+    }
+    if (this.readyPromise) return this.readyPromise
+
+    this.readyPromise = new Promise<WebSocket>((resolve, reject) => {
+      let settled = false
+      const ws = new WebSocket(`ws+unix://${this.socketPath}:/`)
+      const initId = `turnbus-init-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+      const failInit = (err: Error & { requestSent?: boolean }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(initTimer)
+        this.readyPromise = null
+        if (this.ws === ws) this.ws = null
+        try {
+          ws.terminate()
+        } catch {}
+        reject(err)
+      }
+
+      const initTimer = setTimeout(() => {
+        const err = new Error(`Codex WS initialize timed out after ${timeoutMs}ms`) as Error & {
+          requestSent?: boolean
+        }
+        err.requestSent = false
+        failInit(err)
+      }, timeoutMs)
+
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: initId,
+            method: 'initialize',
+            params: {
+              clientInfo: { name: 'turnbus', version: '1.0.0' },
+              capabilities: { experimentalApi: true },
+            },
+          }),
+          err => {
+            if (err) {
+              const e = Object.assign(new Error(`Codex WS initialize send failed: ${err.message}`), {
+                requestSent: false,
+              })
+              failInit(e)
+            }
+          }
+        )
+      })
+
+      ws.on('message', raw => {
+        let msg: any
+        try {
+          msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf-8'))
+        } catch {
+          return
+        }
+
+        if (!settled && msg.id === initId) {
+          if (msg.error) {
+            const e = Object.assign(
+              new Error(`Codex initialize failed: ${msg.error.message ?? JSON.stringify(msg.error)}`),
+              { requestSent: false, rpcErrorCode: msg.error.code }
+            )
+            failInit(e)
+            return
+          }
+          settled = true
+          clearTimeout(initTimer)
+          this.ws = ws
+          this.readyPromise = null
+          try {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }))
+          } catch {}
+          resolve(ws)
+          return
+        }
+
+        if (typeof msg.id === 'string' && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id)!
+          this.pending.delete(msg.id)
+          clearTimeout(p.timer)
+          if (msg.error) {
+            const err = new Error(`Codex ${p.method}: ${msg.error.message ?? JSON.stringify(msg.error)}`) as Error & {
+              requestSent?: boolean
+              rpcErrorCode?: number
+            }
+            err.requestSent = true
+            err.rpcErrorCode = msg.error.code
+            p.reject(err)
+          } else {
+            p.resolve({ result: msg.result, requestSent: true })
+          }
+          this.scheduleIdleClose()
+        }
+      })
+
+      ws.on('unexpected-response', (_req, res) => {
+        const e = Object.assign(
+          new Error(`Codex control socket rejected WebSocket upgrade (HTTP ${res.statusCode})`),
+          { requestSent: false }
+        )
+        failInit(e)
+      })
+
+      ws.on('error', (err: any) => {
+        if (!settled) {
+          const wrapped = Object.assign(new Error(err?.message ?? String(err)), { requestSent: false })
+          failInit(wrapped)
+          return
+        }
+        if (this.ws === ws) this.ws = null
+        this.failAllPending(`Codex control WebSocket error: ${err?.message ?? String(err)}`)
+      })
+
+      ws.on('close', () => {
+        if (!settled) {
+          const e = Object.assign(new Error('Codex control socket closed during WebSocket handshake'), {
+            requestSent: false,
+          })
+          failInit(e)
+          return
+        }
+        if (this.ws === ws) this.ws = null
+        this.clearIdleTimer()
+        this.failAllPending('Codex control socket closed before responding')
+      })
+    })
+
+    return this.readyPromise
+  }
+
+  async call(method: string, params: unknown, timeoutMs: number): Promise<{ result: any; requestSent: boolean }> {
+    const ws = await this.ensureReady(timeoutMs)
+    const reqId = `turnbus-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const payload = JSON.stringify({ jsonrpc: '2.0', id: reqId, method, params })
+
+    return new Promise((resolve, reject) => {
+      const entry: PendingCodexRpc = {
+        method,
+        requestSent: false,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          if (!this.pending.has(reqId)) return
+          this.pending.delete(reqId)
+          const err = new Error(`Codex RPC '${method}' timed out after ${timeoutMs}ms`) as Error & {
+            requestSent?: boolean
+          }
+          err.requestSent = entry.requestSent
+          reject(err)
+          this.scheduleIdleClose()
+        }, timeoutMs),
+      }
+      this.pending.set(reqId, entry)
+
+      ws.send(payload, err => {
+        if (err) {
+          if (!this.pending.has(reqId)) return
+          this.pending.delete(reqId)
+          clearTimeout(entry.timer)
+          const sendErr = new Error(`Codex RPC '${method}' send failed: ${err.message}`) as Error & {
+            requestSent?: boolean
+          }
+          sendErr.requestSent = false
+          reject(sendErr)
+          this.scheduleIdleClose()
+        } else {
+          entry.requestSent = true
+        }
+      })
+    })
+  }
+}
+
+const codexWsPool = new Map<string, PooledCodexWsConnection>()
+
+export function closeCodexControlConnections(): void {
+  for (const conn of codexWsPool.values()) {
+    conn.close()
+  }
+  codexWsPool.clear()
+}
+
 export async function codexControlRpc(
   method: string,
   params: unknown,
@@ -44,88 +294,13 @@ export async function codexControlRpc(
     throw err
   }
 
-  return new Promise((resolve, reject) => {
-    let requestSent = false
-    let settled = false
-    let buffer = ''
-    const reqId = `turnbus-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  let conn = codexWsPool.get(socketPath)
+  if (!conn) {
+    conn = new PooledCodexWsConnection(socketPath)
+    codexWsPool.set(socketPath, conn)
+  }
 
-    const socket = createConnection(socketPath)
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      socket.destroy()
-      const err = new Error(`Codex RPC '${method}' timed out after ${timeoutMs}ms`) as Error & { requestSent?: boolean }
-      err.requestSent = requestSent
-      reject(err)
-    }, timeoutMs)
-
-    socket.on('connect', () => {
-      const payload = JSON.stringify({ jsonrpc: '2.0', id: reqId, method, params }) + '\n'
-      socket.write(payload, err => {
-        if (!err) requestSent = true
-      })
-    })
-
-    socket.on('data', chunk => {
-      buffer += chunk.toString('utf-8')
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (!trimmed) continue
-        try {
-          const msg = JSON.parse(trimmed)
-          if (msg.id === reqId) {
-            settled = true
-            clearTimeout(timer)
-            socket.end()
-            if (msg.error) {
-              const err = new Error(`Codex ${method}: ${msg.error.message ?? JSON.stringify(msg.error)}`) as Error & {
-                requestSent?: boolean
-                rpcErrorCode?: number
-              }
-              err.requestSent = true
-              err.rpcErrorCode = msg.error.code
-              reject(err)
-            } else {
-              resolve({ result: msg.result, requestSent: true })
-            }
-            return
-          }
-        } catch (parseErr: any) {
-          settled = true
-          clearTimeout(timer)
-          socket.destroy()
-          const err = new Error(`Malformed JSON from Codex control socket: ${parseErr?.message}`) as Error & {
-            requestSent?: boolean
-          }
-          err.requestSent = requestSent
-          reject(err)
-          return
-        }
-      }
-    })
-
-    socket.on('error', (err: any) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      err.requestSent = requestSent
-      reject(err)
-    })
-
-    socket.on('close', () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      const err = new Error(`Codex control socket closed before responding to '${method}'`) as Error & {
-        requestSent?: boolean
-      }
-      err.requestSent = requestSent
-      reject(err)
-    })
-  })
+  return conn.call(method, params, timeoutMs)
 }
 
 export type CodexRpcCaller = (
@@ -186,15 +361,19 @@ export function formatCodexEnvelope(message: MessageRecord): string {
   })
 }
 
-function findInProgressTurnId(threadObj: any): string | null {
-  const turns = Array.isArray(threadObj?.turns) ? threadObj.turns : []
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const turn = turns[i]
+function findInProgressTurnIdFromList(turns: any): string | null {
+  const arr = Array.isArray(turns) ? turns : []
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const turn = arr[i]
     if (turn && (turn.status === 'inProgress' || turn.status?.type === 'inProgress') && typeof turn.id === 'string') {
       return turn.id
     }
   }
   return null
+}
+
+function findInProgressTurnId(threadObj: any): string | null {
+  return findInProgressTurnIdFromList(threadObj?.turns)
 }
 
 function extractQueuedSubmissionId(addResult: any): string | null {
@@ -263,7 +442,17 @@ export async function deliverToCodexThread(params: {
   }
 
   if (statusType === 'active') {
-    const expectedTurnId = findInProgressTurnId(thread)
+    let expectedTurnId = findInProgressTurnId(thread)
+    if (!expectedTurnId) {
+      try {
+        const turnsRes = await rpc(
+          'thread/turns/list',
+          { threadId: params.threadId, limit: 5, sortDirection: 'desc', itemsView: 'notLoaded' },
+          { socketPath: params.socketPath }
+        )
+        expectedTurnId = findInProgressTurnIdFromList(turnsRes.result?.data)
+      } catch {}
+    }
     if (expectedTurnId) {
       params.onStageCheckpoint?.('steer_sending', { expectedTurnId, clientUserMessageId: params.nativeClientMessageId })
       try {
@@ -345,7 +534,7 @@ export async function deliverToCodexThread(params: {
       {
         threadId: params.threadId,
         clientUserMessageId: params.nativeClientMessageId,
-        turnParams: { input: inputItems },
+        input: inputItems,
       },
       { socketPath: params.socketPath }
     )

@@ -2,7 +2,12 @@ import { AttemptOutcome, ClaimedDelivery, TurnBusDB } from './db.ts'
 import { canonicalizePath, isSameOrSubpath, RosterManager } from './roster.ts'
 import { AgyCommandRunner, deliverToAgyConversation } from './adapters/agy.ts'
 import { ClaudeAdapterSender, deliverToClaudeChannel } from './adapters/claude.ts'
-import { CodexRpcCaller, deliverToCodexThread, discoverLoadedCodexThreads } from './adapters/codex.ts'
+import {
+  closeCodexControlConnections,
+  CodexRpcCaller,
+  deliverToCodexThread,
+  discoverLoadedCodexThreads,
+} from './adapters/codex.ts'
 
 export interface PushDispatcherDeps {
   db: TurnBusDB
@@ -40,6 +45,9 @@ export class PushDispatcher {
     this.stopped = true
     if (this.inFlightTasks.size > 0) {
       await Promise.allSettled(Array.from(this.inFlightTasks))
+    }
+    if (!this.deps.codexRpc) {
+      closeCodexControlConnections()
     }
   }
 

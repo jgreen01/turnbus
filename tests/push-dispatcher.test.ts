@@ -1,5 +1,15 @@
 import { describe, expect, test } from 'bun:test'
+import { createServer as createHttpServer } from 'node:http'
+import { mkdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WebSocketServer } from 'ws'
 import { formatClaudeChannelNotification } from '../src/adapters/claude.ts'
+import {
+  closeCodexControlConnections,
+  deliverToCodexThread,
+  discoverLoadedCodexThreads,
+} from '../src/adapters/codex.ts'
 import { TurnBusDB } from '../src/db.ts'
 import { PushDispatcher } from '../src/push-dispatcher.ts'
 import { RosterManager } from '../src/roster.ts'
@@ -174,5 +184,125 @@ describe('PushDispatcher & platform push adapters', () => {
     expect(db.readInbox({ recipientId: 'carol', autoAck: false })).toHaveLength(1)
 
     db.close()
+  })
+
+  test('speaks Codex 0.172+ WebSocket-over-Unix-socket with initialize handshake, thread/turns/list steer, and top-level input queue/add', async () => {
+    const tmpDir = join(tmpdir(), `turnbus-codex-ws-${Date.now()}`)
+    mkdirSync(tmpDir, { recursive: true })
+    const sockPath = join(tmpDir, 'control.sock')
+    const seenMethods: string[] = []
+    let queueAddParams: any = null
+    let steeredExpectedTurnId = null as string | null
+
+    const httpServer = createHttpServer()
+    const wss = new WebSocketServer({ server: httpServer })
+    let threadStatus: 'active' | 'idle' = 'active'
+
+    wss.on('connection', ws => {
+      let initialized = false
+      ws.on('message', raw => {
+        const msg = JSON.parse(raw.toString())
+        seenMethods.push(msg.method)
+        if (msg.method === 'initialize') {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-tui/0.172.0' } }))
+          return
+        }
+        if (msg.method === 'initialized') {
+          initialized = true
+          return
+        }
+        if (!initialized) {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Not initialized' } }))
+          return
+        }
+        if (msg.method === 'thread/loaded/list') {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { data: ['thread-ws-1'], nextCursor: null } }))
+        } else if (msg.method === 'thread/read') {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                thread: {
+                  id: msg.params.threadId,
+                  cwd: '/tmp/codex-ws-project',
+                  status: { type: threadStatus, activeFlags: [] },
+                  turns: [], // Codex 0.172 metadata-only read omits turns
+                },
+              },
+            })
+          )
+        } else if (msg.method === 'thread/turns/list') {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                data: [{ id: 'turn-live-42', status: 'inProgress' }],
+                nextCursor: null,
+              },
+            })
+          )
+        } else if (msg.method === 'turn/steer') {
+          steeredExpectedTurnId = msg.params.expectedTurnId
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turnId: msg.params.expectedTurnId } }))
+        } else if (msg.method === 'thread/queue/add') {
+          queueAddParams = msg.params
+          ws.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { queuedSubmission: { id: 'qsub-99' } },
+            })
+          )
+        } else if (msg.method === 'thread/queue/start') {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-started-100' } } }))
+        }
+      })
+    })
+
+    await new Promise<void>(resolve => httpServer.listen(sockPath, resolve))
+    const db = new TurnBusDB(':memory:')
+    db.upsertAgent({ id: 'alice', tool: 'claude' })
+    db.upsertAgent({ id: 'bob', tool: 'codex' })
+    const m1 = db.sendDirectMessage({ senderId: 'alice', recipientId: 'bob', body: 'steer active turn' })
+    const m2 = db.sendDirectMessage({ senderId: 'alice', recipientId: 'bob', body: 'wake idle turn' })
+
+    try {
+      const threads = await discoverLoadedCodexThreads({ socketPath: sockPath })
+      expect(threads).toHaveLength(1)
+      expect(threads[0].threadId).toBe('thread-ws-1')
+      expect(threads[0].cwd).toBe('/tmp/codex-ws-project')
+
+      // Active thread without inline turns uses thread/turns/list -> turn/steer
+      const steerRes = await deliverToCodexThread({
+        threadId: 'thread-ws-1',
+        message: m1.message,
+        nativeClientMessageId: '1:1',
+        socketPath: sockPath,
+      })
+      expect(steerRes.outcome).toBe('accepted')
+      expect(steerRes.stage).toBe('steer_accepted')
+      expect(steeredExpectedTurnId).toBe('turn-live-42')
+
+      // Idle thread uses thread/queue/add with top-level `input` -> thread/queue/start
+      threadStatus = 'idle'
+      const queueRes = await deliverToCodexThread({
+        threadId: 'thread-ws-1',
+        message: m2.message,
+        nativeClientMessageId: '2:1',
+        socketPath: sockPath,
+      })
+      expect(queueRes.outcome).toBe('accepted')
+      expect(queueRes.stage).toBe('queue_started')
+      expect(Array.isArray(queueAddParams?.input)).toBe(true)
+      expect(queueAddParams?.turnParams).toBeUndefined()
+      expect(seenMethods.filter(m => m === 'initialize')).toHaveLength(1) // pooled connection reused
+    } finally {
+      closeCodexControlConnections()
+      await new Promise<void>(resolve => wss.close(() => httpServer.close(() => resolve())))
+      db.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })
