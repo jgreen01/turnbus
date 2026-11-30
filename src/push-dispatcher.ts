@@ -6,6 +6,7 @@ import {
   closeCodexControlConnections,
   CodexRpcCaller,
   deliverToCodexThread,
+  DiscoveredCodexThread,
   discoverLoadedCodexThreads,
 } from './adapters/codex.ts'
 
@@ -92,6 +93,77 @@ export class PushDispatcher {
     this.recipientWakeHistory.set(recipientId, prev)
   }
 
+  private isCodexThreadActivelyOwnedByOther(threadId: string, selfAgentId?: string | null): boolean {
+    const owners = this.deps.db.db
+      .query(`SELECT * FROM agent_sessions WHERE native_session_id = ? AND is_current = 1`)
+      .all(threadId) as Array<import('./db.ts').AgentSessionRecord>
+    const selfLower = selfAgentId?.toLowerCase() ?? null
+    for (const owner of owners) {
+      if (selfLower && owner.agent_id === selfLower) continue
+      if (this.deps.roster.isSessionActive(owner)) return true
+    }
+    return false
+  }
+
+  private findUnclaimedCodexThreadForWorkspace(
+    threads: DiscoveredCodexThread[],
+    workspaceCwd: string,
+    selfAgentId?: string | null
+  ): DiscoveredCodexThread | null {
+    const canonWs = canonicalizePath(workspaceCwd)
+    if (!canonWs) return null
+
+    const matching = threads.filter(t => {
+      const canonThreadCwd = canonicalizePath(t.cwd)
+      if (!canonThreadCwd) return false
+      const rel = isSameOrSubpath(canonThreadCwd, canonWs).match || isSameOrSubpath(canonWs, canonThreadCwd).match
+      if (!rel) return false
+      return !this.isCodexThreadActivelyOwnedByOther(t.threadId, selfAgentId)
+    })
+
+    if (matching.length === 0) return null
+    const exactMatches = matching.filter(t => canonicalizePath(t.cwd) === canonWs)
+    const candidates = exactMatches.length > 0 ? exactMatches : matching
+    // Strict 1:1 elimination: never guess when multiple unclaimed threads match
+    return candidates.length === 1 ? candidates[0] : null
+  }
+
+  private hasRealActiveCodexSession(agentId: string): boolean {
+    const sess = this.deps.db.getCurrentSession(agentId)
+    if (!this.deps.roster.isSessionActive(sess)) return false
+    return !sess!.native_session_id.startsWith('pid:')
+  }
+
+  async claimUnboundCodexThread(
+    workspaceCwd: string | null | undefined,
+    selfAgentId?: string | null
+  ): Promise<DiscoveredCodexThread | null> {
+    if (this.stopped || !workspaceCwd) return null
+    const canonWs = canonicalizePath(workspaceCwd)
+    if (!canonWs) return null
+
+    // Count other currently unbound codex agents sharing this exact workspace
+    const otherUnboundInWs = this.deps.db
+      .listAgents()
+      .filter(a => {
+        if (a.tool !== 'codex' || !a.workspace) return false
+        if (selfAgentId && a.id === selfAgentId.toLowerCase()) return false
+        const aWs = canonicalizePath(a.workspace)
+        if (!aWs || !(isSameOrSubpath(aWs, canonWs).match || isSameOrSubpath(canonWs, aWs).match)) return false
+        return !this.hasRealActiveCodexSession(a.id)
+      })
+    if (otherUnboundInWs.length > 0) return null
+
+    let threads: DiscoveredCodexThread[] = []
+    try {
+      threads = await discoverLoadedCodexThreads({ rpc: this.deps.codexRpc })
+    } catch {
+      return null
+    }
+    if (this.stopped) return null
+    return this.findUnclaimedCodexThreadForWorkspace(threads, canonWs, selfAgentId)
+  }
+
   async reconcileCodexBindings(): Promise<void> {
     if (this.stopped) return
     return this.trackTask(this.reconcileCodexBindingsImpl())
@@ -153,28 +225,29 @@ export class PushDispatcher {
 
         if (agent.workspace) {
           const canonWs = canonicalizePath(agent.workspace)
-          const matchingThreads = threads.filter(t => {
-            const canonThreadCwd = canonicalizePath(t.cwd)
-            if (!canonWs || !canonThreadCwd || !isSameOrSubpath(canonThreadCwd, canonWs).match) {
-              return false
-            }
-            const existingOwner = this.deps.db.db
-              .query(`SELECT agent_id FROM agent_sessions WHERE native_session_id = ? LIMIT 1`)
-              .get(t.threadId) as { agent_id: string } | null
-            return !existingOwner || existingOwner.agent_id === agent.id
+          if (!canonWs) continue
+          const unboundInSameWs = codexAgents.filter(other => {
+            if (!other.workspace) return false
+            const oWs = canonicalizePath(other.workspace)
+            if (!oWs || !(isSameOrSubpath(oWs, canonWs).match || isSameOrSubpath(canonWs, oWs).match)) return false
+            return !this.hasRealActiveCodexSession(other.id)
           })
-          if (matchingThreads.length === 1) {
-            const t = matchingThreads[0]
+          if (unboundInSameWs.length !== 1) continue
+
+          const matched = this.findUnclaimedCodexThreadForWorkspace(threads, canonWs, agent.id)
+          if (matched) {
+            const cur = this.deps.db.getCurrentSession(agent.id)
             this.deps.db.bindAgentSession({
               agentId: agent.id,
-              endpointKey: t.endpointKey,
-              nativeSessionId: t.threadId,
-              workspace: t.cwd || agent.workspace,
-              nativeStatus: t.statusType,
+              endpointKey: matched.endpointKey,
+              nativeSessionId: matched.threadId,
+              workspace: matched.cwd || agent.workspace,
+              nativeStatus: matched.statusType,
               capabilities: {
                 push: 'codex_control',
-                activeFlags: t.activeFlags,
+                activeFlags: matched.activeFlags,
               },
+              allowRebind: Boolean(cur && cur.native_session_id.startsWith('pid:')),
             })
           }
         }
@@ -342,7 +415,7 @@ export class PushDispatcher {
         if (this.stopped) return
         session = this.deps.db.getCurrentSession(agent.id)
       }
-      if (!session || !session.native_session_id) {
+      if (!session || !session.native_session_id || session.native_session_id.startsWith('pid:')) {
         this.holdInInbox(
           item,
           'codex_unbound',

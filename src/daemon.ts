@@ -52,6 +52,8 @@ export interface DaemonOptions {
   seedDefaultChannel?: boolean
   codexRpc?: CodexRpcCaller
   agyRunner?: AgyCommandRunner
+  procRoot?: string
+  isProcessAlive?: (pid: number, processStartedAt: string) => boolean
   reconcileIntervalMs?: number
   maxWakesPerMinute?: number
   maxAgentReplyDepth?: number
@@ -123,7 +125,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
   const db = new TurnBusDB(options.dbPath ?? join(stateDir, 'turnbus.sqlite'), {
     seedDefaultChannel: options.seedDefaultChannel,
   })
-  const roster = new RosterManager(db, stateDir)
+  const roster = new RosterManager(db, stateDir, {
+    procRoot: options.procRoot,
+    isProcessAlive: options.isProcessAlive,
+  })
   const instanceId = randomUUID()
   const events = new EventEmitter()
   events.setMaxListeners(200)
@@ -158,7 +163,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     if (requireChannelCapable) {
       const currentSess = db.getCurrentSession(target)
       if (currentSess?.pid) {
-        const liveCmdline = readProcCmdline(currentSess.pid)
+        const liveCmdline = readProcCmdline(currentSess.pid, options.procRoot)
         if (liveCmdline !== null && !hasClaudeChannelServerFlag(liveCmdline, 'turnbus')) {
           return null
         }
@@ -195,7 +200,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
   const hasActiveBoundSession = (agentId: string): boolean => {
     const target = agentId.toLowerCase()
     const cur = db.getCurrentSession(target)
-    if (cur && cur.lease_expires_at > Date.now()) {
+    if (roster.isSessionActive(cur)) {
       return true
     }
     const tok = agentSessionTokens.get(target)
@@ -389,7 +394,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         const capObj = sess ? JSON.parse(sess.capabilities || '{}') : {}
         pushCapability = Boolean(getActiveAdapterSocket(a.id, true)) || capObj.push === 'channel' ? 'channel' : 'none'
       } else if (a.tool === 'codex') {
-        pushCapability = isBound ? 'codex_control' : 'none'
+        pushCapability = isBound && !sess!.native_session_id.startsWith('pid:') ? 'codex_control' : 'none'
       } else if (a.tool === 'agy') {
         pushCapability = roster.getPrivateAgyCredentials(a.id) ? 'agentapi' : 'none'
       }
@@ -548,28 +553,103 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         return Response.json({ error: "Only UI token may act as 'user'" }, { status: 403 })
       }
 
+      const rawPid = typeof body.pid === 'number' && Number.isFinite(body.pid) ? body.pid : null
+      const rawProcStart = body.processStartedAt ? String(body.processStartedAt) : null
+      const verifiedPidClaim =
+        rawPid && rawProcStart && roster.isProcessAlive(rawPid, rawProcStart)
+          ? { pid: rawPid, processStartedAt: rawProcStart }
+          : null
+
+      let effectiveInputNativeId = body.nativeSessionId ?? null
+      let effectiveEndpointKey = body.endpointKey ?? null
+      let effectiveWorkspaceCwd = body.workspaceCwd ?? null
+      let effectiveNativeStatus = body.nativeStatus ?? 'online'
+
+      if (body.tool === 'codex' && !effectiveInputNativeId && effectiveWorkspaceCwd) {
+        const claimedCodex = await dispatcher.claimUnboundCodexThread(
+          effectiveWorkspaceCwd,
+          body.explicitAgentId ?? null
+        )
+        if (claimedCodex) {
+          effectiveInputNativeId = claimedCodex.threadId
+          effectiveEndpointKey = claimedCodex.endpointKey
+          effectiveWorkspaceCwd = claimedCodex.cwd || effectiveWorkspaceCwd
+          effectiveNativeStatus = claimedCodex.statusType || effectiveNativeStatus
+        }
+      }
+
+      const providedHeaderTok = req.headers.get('x-turnbus-session-token')?.trim()
+
+      // Enforce "one process = one agent" for Antigravity before mutating roster state
+      if (body.tool === 'agy' && verifiedPidClaim) {
+        const existingPidHolder = db.findCurrentSessionByPid(
+          'agy',
+          verifiedPidClaim.pid,
+          verifiedPidClaim.processStartedAt
+        )
+        if (existingPidHolder && roster.isSessionActive(existingPidHolder)) {
+          const holderHasToken =
+            authRes.role === 'ui' || matchesHandleSessionToken(existingPidHolder.agent_id, providedHeaderTok)
+          const isExplicitDifferentHandle = Boolean(
+            body.explicitAgentId && body.explicitAgentId.trim().toLowerCase() !== existingPidHolder.agent_id
+          )
+          const isDifferentNonProvisionalSession = Boolean(
+            effectiveInputNativeId &&
+            !existingPidHolder.native_session_id.startsWith('pid:') &&
+            effectiveInputNativeId !== existingPidHolder.native_session_id
+          )
+          if (!holderHasToken && (isExplicitDifferentHandle || isDifferentNonProvisionalSession)) {
+            return Response.json(
+              {
+                error: `Process (${verifiedPidClaim.pid}, ${verifiedPidClaim.processStartedAt}) is already claimed by live handle '${existingPidHolder.agent_id}'`,
+              },
+              { status: 403 }
+            )
+          }
+        }
+      }
+
       const resolved = roster.resolveAgentIdentity({
         tool: body.tool,
-        workspaceCwd: body.workspaceCwd,
+        workspaceCwd: effectiveWorkspaceCwd,
         explicitAgentId: body.explicitAgentId,
         displayName: body.displayName,
-        nativeSessionId: body.nativeSessionId,
+        nativeSessionId: effectiveInputNativeId,
+        pid: verifiedPidClaim?.pid ?? null,
+        processStartedAt: verifiedPidClaim?.processStartedAt ?? null,
         setWorkspaceDefault: body.setWorkspaceDefault,
       })
 
       const existingAgyCreds = body.tool === 'agy' ? roster.getPrivateAgyCredentials(resolved.agentId) : null
       const currentBoundSess = db.getCurrentSession(resolved.agentId)
       const isHandleBound = hasActiveBoundSession(resolved.agentId)
-      const providedHeaderTok = req.headers.get('x-turnbus-session-token')?.trim()
       const hasMatchingHandleToken =
         authRes.role === 'ui' || matchesHandleSessionToken(resolved.agentId, providedHeaderTok)
+
+      const isSameNativeHookUpdate = Boolean(
+        body.issueSessionToken === false &&
+        effectiveInputNativeId &&
+        currentBoundSess?.native_session_id === effectiveInputNativeId
+      )
+
+      if (
+        isHandleBound &&
+        currentBoundSess?.session_token_hash !== null &&
+        !hasMatchingHandleToken &&
+        !isSameNativeHookUpdate
+      ) {
+        return Response.json(
+          { error: `Attaching to or rebinding live handle '${resolved.agentId}' requires its x-turnbus-session-token or UI role` },
+          { status: 403 }
+        )
+      }
 
       if (
         isHandleBound &&
         body.allowRebind &&
-        body.nativeSessionId &&
+        effectiveInputNativeId &&
         currentBoundSess?.native_session_id &&
-        body.nativeSessionId !== currentBoundSess.native_session_id &&
+        effectiveInputNativeId !== currentBoundSess.native_session_id &&
         !hasMatchingHandleToken
       ) {
         return Response.json(
@@ -580,23 +660,61 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
       let effectiveChannelCapable = Boolean(body.channelCapable)
       if (body.tool === 'claude' && body.pid) {
-        const liveCmdline = readProcCmdline(body.pid)
+        const liveCmdline = readProcCmdline(body.pid, options.procRoot)
         if (liveCmdline !== null) {
           effectiveChannelCapable = hasClaudeChannelServerFlag(liveCmdline, 'turnbus')
         }
       }
 
+      const isProvisionalPidUpgrade = Boolean(
+        (body.tool === 'agy' || body.tool === 'codex') &&
+        effectiveInputNativeId &&
+        !effectiveInputNativeId.startsWith('pid:') &&
+        currentBoundSess?.native_session_id.startsWith('pid:') &&
+        (hasMatchingHandleToken ||
+          (verifiedPidClaim &&
+            currentBoundSess?.pid === verifiedPidClaim.pid &&
+            String(currentBoundSess?.process_started_at ?? '') === verifiedPidClaim.processStartedAt))
+      )
+
+      let effectiveNativeSessionId = effectiveInputNativeId ?? currentBoundSess?.native_session_id ?? null
+      if (!effectiveNativeSessionId && (body.tool === 'agy' || body.tool === 'codex') && verifiedPidClaim) {
+        effectiveNativeSessionId = `pid:${verifiedPidClaim.pid}:${verifiedPidClaim.processStartedAt}`
+      }
+
+      if (effectiveNativeSessionId && !effectiveNativeSessionId.startsWith('pid:') && authRes.role !== 'ui') {
+        const existingNativeOwner = db.db
+          .query(`SELECT * FROM agent_sessions WHERE native_session_id = ? AND is_current = 1 LIMIT 1`)
+          .get(effectiveNativeSessionId) as import('./db.ts').AgentSessionRecord | null
+        if (
+          existingNativeOwner &&
+          existingNativeOwner.agent_id !== resolved.agentId &&
+          roster.isSessionActive(existingNativeOwner)
+        ) {
+          return Response.json(
+            {
+              error: `Native session '${effectiveNativeSessionId}' is already bound to live handle '${existingNativeOwner.agent_id}'`,
+            },
+            { status: 403 }
+          )
+        }
+      }
+
+      const deadProcessReclaim = Boolean(currentBoundSess && !isHandleBound)
+      const effectiveAllowRebind =
+        deadProcessReclaim ||
+        (Boolean(body.allowRebind || isProvisionalPidUpgrade) && (!isHandleBound || hasMatchingHandleToken))
+
       let bindResult = null
-      const effectiveNativeSessionId = body.nativeSessionId ?? currentBoundSess?.native_session_id ?? null
       if (effectiveNativeSessionId) {
         bindResult = db.bindAgentSession({
           agentId: resolved.agentId,
-          endpointKey: body.endpointKey ?? `${body.tool}:local`,
+          endpointKey: effectiveEndpointKey ?? `${body.tool}:local`,
           nativeSessionId: effectiveNativeSessionId,
-          workspace: body.workspaceCwd,
-          pid: body.pid ?? null,
-          processStartedAt: body.processStartedAt ?? null,
-          nativeStatus: body.nativeStatus ?? 'online',
+          workspace: effectiveWorkspaceCwd,
+          pid: verifiedPidClaim?.pid ?? (body.tool === 'agy' ? null : rawPid),
+          processStartedAt: verifiedPidClaim?.processStartedAt ?? (body.tool === 'agy' ? null : rawProcStart),
+          nativeStatus: effectiveNativeStatus,
           capabilities: {
             push:
               body.tool === 'claude'
@@ -604,7 +722,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
                   ? 'channel'
                   : 'none'
                 : body.tool === 'codex'
-                  ? 'codex_control'
+                  ? effectiveNativeSessionId.startsWith('pid:')
+                    ? 'none'
+                    : 'codex_control'
                   : body.tool === 'agy' && ((body.lsAddress && body.csrfToken) || existingAgyCreds)
                     ? 'agentapi'
                     : 'none',
@@ -615,12 +735,19 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
               ? { lsAddress: existingAgyCreds.lsAddress }
               : {},
           connectionEpoch: randomUUID(),
-          allowRebind: body.allowRebind && (!isHandleBound || hasMatchingHandleToken),
+          allowRebind: effectiveAllowRebind,
         })
       }
 
       const bindOk = bindResult ? bindResult.ok : true
-      if (bindOk && body.tool === 'agy' && body.lsAddress && body.csrfToken && effectiveNativeSessionId) {
+      if (
+        bindOk &&
+        body.tool === 'agy' &&
+        body.lsAddress &&
+        body.csrfToken &&
+        effectiveNativeSessionId &&
+        !effectiveNativeSessionId.startsWith('pid:')
+      ) {
         roster.setPrivateAgyCredentials(resolved.agentId, {
           conversationId: effectiveNativeSessionId,
           lsAddress: body.lsAddress,
@@ -633,8 +760,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       let returnedSessionToken: string | null = null
       if (bindOk) {
         const prevTok = agentSessionTokens.get(resolved.agentId)
+        const preservePrevTok = Boolean(prevTok && (!bindResult?.rebound || isProvisionalPidUpgrade))
         if (body.issueSessionToken === false) {
-          if (prevTok && !bindResult?.rebound) {
+          if (preservePrevTok && prevTok) {
             db.setSessionTokenHash(resolved.agentId, hashSessionToken(prevTok))
             sessionTokens.set(prevTok, {
               agentId: resolved.agentId,
@@ -643,11 +771,11 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           }
         } else {
           let mintedSessionToken: string
-          if (prevTok && !bindResult?.rebound) {
+          if (preservePrevTok && prevTok && hasMatchingHandleToken) {
             mintedSessionToken = prevTok
           } else if (
             providedHeaderTok &&
-            !bindResult?.rebound &&
+            (!bindResult?.rebound || isProvisionalPidUpgrade) &&
             matchesHandleSessionToken(resolved.agentId, providedHeaderTok)
           ) {
             mintedSessionToken = providedHeaderTok
@@ -1451,7 +1579,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           let wsChannelCapable = Boolean(msg.channelCapable)
           const currentSess = db.getCurrentSession(agentId)
           if (currentSess?.pid) {
-            const liveCmdline = readProcCmdline(currentSess.pid)
+            const liveCmdline = readProcCmdline(currentSess.pid, options.procRoot)
             if (liveCmdline !== null) {
               wsChannelCapable = hasClaudeChannelServerFlag(liveCmdline, 'turnbus')
             }

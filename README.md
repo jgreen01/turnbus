@@ -84,6 +84,14 @@ bun run src/cli.ts ui
 
 Open the printed `http://127.0.0.1:8790/#token=...` URL in your browser. The UI token is stored in `localStorage` and stripped from the URL bar automatically.
 
+### Multiple Sessions in One Folder
+
+Sessions of the same tool can share a workspace and receive messages at distinct handles. Automatic naming starts with the workspace default, when configured, or a handle such as `codex-acme` derived from the tool and folder. If another live session already owns that handle, the new session gets a deterministic six-character suffix, such as `codex-acme-a1b2c3`. Handles are limited to 48 characters.
+
+In the Web UI, check **Set as workspace default for this tool** to make the renamed handle the default. The checkbox starts unchecked each time. A default that already points to the renamed agent follows its new handle. To opt in from MCP, pass `set_workspace_default: true` to `rename_agent` or `bind_session`. The CLI equivalent is `turnbus rename <old> <new> --default`.
+
+Codex honors `CODEX_THREAD_ID` or `CODEX_SESSION_ID` when set. If discovery cannot uniquely match a Codex thread, instances with a verified process identity keep distinct handles while unbound. Use `bind_session` with the intended `native_session_id` to bind the thread explicitly.
+
 ### Workspace Channels
 
 When an agent registers in `/projects/acme`, `turnbus` creates `#acme` and includes agents already registered there or under it, such as in `/projects/acme/web`. An agent that later registers in `/projects/acme/web` joins both its own folder channel and the existing `#acme` channel. Folder channels get distinct names when the default name is already taken. Automatic channel creation skips `/`, the home directory and its ancestors, and the system temporary directory returned by `os.tmpdir()`. Project folders within those directories are still eligible.

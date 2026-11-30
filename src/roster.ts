@@ -3,6 +3,7 @@ import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import {
+  AgentSessionRecord,
   canonicalizePath,
   canonicalizeWorkspace,
   isBroadRootWorkspace,
@@ -58,6 +59,41 @@ export function readProcCmdline(pid: number, procRoot = '/proc'): string | null 
   } catch {
     return null
   }
+}
+
+export function readProcComm(pid: number, procRoot = '/proc'): string | null {
+  const commPath = join(procRoot, String(pid), 'comm')
+  if (!existsSync(commPath)) return null
+  try {
+    return readFileSync(commPath, 'utf-8').trim()
+  } catch {
+    return null
+  }
+}
+
+export function discoverAgyAncestorProcess(
+  startPid: number,
+  procRoot = '/proc',
+  maxDepth = 6
+): { pid: number; starttime: string } | null {
+  let currentPid = startPid
+  let firstStat: { pid: number; starttime: string } | null = null
+  for (let depth = 0; depth < maxDepth && currentPid > 1; depth++) {
+    const stat = readProcStat(currentPid, procRoot)
+    if (!stat) break
+    if (!firstStat) firstStat = { pid: currentPid, starttime: stat.starttime }
+    const comm = (readProcComm(currentPid, procRoot) ?? '').toLowerCase()
+    const cmdline = (readProcCmdline(currentPid, procRoot) ?? '').toLowerCase()
+    if (
+      comm === 'agy' ||
+      comm.includes('antigravity') ||
+      /(?:^|\s|\/)agy(?:\s|$)/.test(cmdline)
+    ) {
+      return { pid: currentPid, starttime: stat.starttime }
+    }
+    currentPid = stat.ppid
+  }
+  return firstStat
 }
 
 export function hasClaudeChannelServerFlag(cmdline: string, serverKey = 'turnbus'): boolean {
@@ -154,15 +190,42 @@ export function scanAllLiveClaudeSessions(options: {
   return results
 }
 
+export interface RosterManagerOptions {
+  procRoot?: string
+  isProcessAlive?: (pid: number, processStartedAt: string) => boolean
+}
+
 export class RosterManager {
   private readonly db: TurnBusDB
   private readonly agyCredsPath: string | null
+  private readonly procRoot: string
+  private readonly isProcessAliveFn: (pid: number, processStartedAt: string) => boolean
   private readonly privateAgyCredentials = new Map<string, PrivateAgyCredentials>()
 
-  constructor(db: TurnBusDB, stateDir?: string) {
+  constructor(db: TurnBusDB, stateDir?: string, options: RosterManagerOptions = {}) {
     this.db = db
     this.agyCredsPath = stateDir ? join(stateDir, 'agy-creds.json') : null
+    this.procRoot = options.procRoot ?? '/proc'
+    this.isProcessAliveFn =
+      options.isProcessAlive ??
+      ((pid: number, processStartedAt: string) => {
+        const stat = readProcStat(pid, this.procRoot)
+        return Boolean(stat && String(stat.starttime) === String(processStartedAt))
+      })
     this.loadPersistedAgyCredentials()
+  }
+
+  isProcessAlive(pid: number, processStartedAt: string): boolean {
+    if (!Number.isFinite(pid) || pid <= 0 || !processStartedAt) return false
+    return this.isProcessAliveFn(pid, String(processStartedAt))
+  }
+
+  isSessionActive(sess: AgentSessionRecord | null | undefined, now = Date.now()): boolean {
+    if (!sess || sess.lease_expires_at <= now) return false
+    if (sess.pid && sess.process_started_at) {
+      return this.isProcessAlive(sess.pid, sess.process_started_at)
+    }
+    return true
   }
 
   private loadPersistedAgyCredentials(): void {
@@ -205,14 +268,22 @@ export class RosterManager {
     explicitAgentId?: string | null
     displayName?: string | null
     nativeSessionId?: string | null
+    pid?: number | null
+    processStartedAt?: string | null
     setWorkspaceDefault?: boolean
     autoCreate?: boolean
+    now?: number
   }): {
     agentId: string
     displayName: string
     matchedBy: 'explicit' | 'session' | 'workspace_rule' | 'auto' | 'unmatched'
   } {
+    const now = params.now ?? Date.now()
     const canonCwd = canonicalizePath(params.workspaceCwd)
+    const verifiedPid =
+      params.pid && params.processStartedAt && this.isProcessAlive(params.pid, params.processStartedAt)
+        ? { pid: params.pid, processStartedAt: String(params.processStartedAt) }
+        : null
 
     if (params.explicitAgentId) {
       const explicit = normalizeHandle(params.explicitAgentId)
@@ -262,31 +333,90 @@ export class RosterManager {
       }
     }
 
+    if (verifiedPid && (params.tool === 'agy' || (params.tool === 'codex' && !params.nativeSessionId))) {
+      const pidSess = this.db.findCurrentSessionByPid(
+        params.tool,
+        verifiedPid.pid,
+        verifiedPid.processStartedAt,
+        now
+      )
+      if (
+        pidSess &&
+        this.isSessionActive(pidSess, now) &&
+        (!params.nativeSessionId ||
+          pidSess.native_session_id === params.nativeSessionId ||
+          pidSess.native_session_id.startsWith('pid:'))
+      ) {
+        const existing = this.db.getAgent(pidSess.agent_id)
+        if (existing && existing.tool === params.tool) {
+          if (params.displayName) {
+            const upd = this.db.upsertAgent({
+              id: existing.id,
+              displayName: params.displayName,
+              tool: params.tool,
+              workspace: canonCwd,
+            })
+            return { agentId: upd.id, displayName: upd.display_name, matchedBy: 'session' }
+          }
+          return { agentId: existing.id, displayName: existing.display_name, matchedBy: 'session' }
+        }
+      }
+    }
+
+    const isSameClaim = (sess: AgentSessionRecord): boolean => {
+      if (params.nativeSessionId && sess.native_session_id === params.nativeSessionId) return true
+      if (
+        verifiedPid &&
+        sess.pid === verifiedPid.pid &&
+        String(sess.process_started_at ?? '') === verifiedPid.processStartedAt &&
+        ((params.tool === 'agy' && (!params.nativeSessionId || sess.native_session_id.startsWith('pid:'))) ||
+          (params.tool === 'codex' && !params.nativeSessionId && sess.native_session_id.startsWith('pid:')))
+      ) {
+        return true
+      }
+      return false
+    }
+
+    const hasActiveSessionConflict = (sess: AgentSessionRecord | null): boolean => {
+      if (!this.isSessionActive(sess, now)) return false
+      if (isSameClaim(sess!)) return false
+      return true
+    }
+
+    let preferredBaseId: string | null = null
     if (canonCwd && params.tool !== 'user') {
       const rules = this.db.listWorkspaceRules().filter(r => r.tool === params.tool)
+      let matchedRuleHandle: string | null = null
       for (const r of rules) {
         if (isSameOrSubpath(canonCwd, r.workspace).exact) {
+          matchedRuleHandle = r.handle
+          break
+        }
+      }
+      if (!matchedRuleHandle) {
+        const subpathMatches = rules.filter(r => {
+          const rel = isSameOrSubpath(canonCwd, r.workspace)
+          return rel.match && !rel.exact
+        })
+        if (subpathMatches.length === 1) {
+          matchedRuleHandle = subpathMatches[0].handle
+        }
+      }
+
+      if (matchedRuleHandle) {
+        const existingRuleAgent = this.db.getAgent(matchedRuleHandle)
+        const activeRuleSess = existingRuleAgent ? this.db.getCurrentSession(matchedRuleHandle, now) : null
+        const toolMismatch = Boolean(existingRuleAgent && existingRuleAgent.tool !== params.tool)
+        if (!toolMismatch && !hasActiveSessionConflict(activeRuleSess)) {
           const agent = this.db.upsertAgent({
-            id: r.handle,
+            id: matchedRuleHandle,
             displayName: params.displayName ?? undefined,
             tool: params.tool,
             workspace: canonCwd,
           })
           return { agentId: agent.id, displayName: agent.display_name, matchedBy: 'workspace_rule' }
         }
-      }
-      const subpathMatches = rules.filter(r => {
-        const rel = isSameOrSubpath(canonCwd, r.workspace)
-        return rel.match && !rel.exact
-      })
-      if (subpathMatches.length === 1) {
-        const agent = this.db.upsertAgent({
-          id: subpathMatches[0].handle,
-          displayName: params.displayName ?? undefined,
-          tool: params.tool,
-          workspace: canonCwd,
-        })
-        return { agentId: agent.id, displayName: agent.display_name, matchedBy: 'workspace_rule' }
+        preferredBaseId = matchedRuleHandle
       }
     }
 
@@ -305,24 +435,33 @@ export class RosterManager {
           .replace(/^-+|-+$/g, '')
       : 'session'
     const baseFolder = folderRaw.slice(0, Math.max(8, 40 - params.tool.length)).replace(/-+$/g, '') || 'session'
-    const cleanBaseId = `${params.tool}-${baseFolder}`.replace(/-+/g, '-').slice(0, 48)
+    const cleanBaseId = preferredBaseId
+      ? preferredBaseId.slice(0, 48)
+      : `${params.tool}-${baseFolder}`.replace(/-+/g, '-').slice(0, 48)
 
-    // Use clean <tool>-<folder> if free or already owned by this session/unbound; otherwise append 6-char hash
+    // Use clean base handle if free or owned by this session/dead process; otherwise append deterministic 6-char hash
     const existingBase = this.db.getAgent(cleanBaseId)
-    const activeBaseSess = existingBase ? this.db.getCurrentSession(cleanBaseId) : null
+    const activeBaseSess = existingBase ? this.db.getCurrentSession(cleanBaseId, now) : null
     const baseConflict =
-      (existingBase && existingBase.tool !== params.tool) ||
-      (activeBaseSess && params.nativeSessionId && activeBaseSess.native_session_id !== params.nativeSessionId)
+      Boolean(existingBase && existingBase.tool !== params.tool) || hasActiveSessionConflict(activeBaseSess)
 
     let targetId = cleanBaseId
-    let defaultDisplay = params.displayName?.trim() || `${params.tool}:${baseFolder}`
+    let defaultDisplay = params.displayName?.trim() || (preferredBaseId ?? `${params.tool}:${baseFolder}`)
     if (baseConflict) {
-      const seed = params.nativeSessionId || `${canonCwd}:${Date.now()}`
+      const seed =
+        params.nativeSessionId ||
+        (params.pid && params.processStartedAt
+          ? `${params.pid}:${params.processStartedAt}`
+          : `${canonCwd ?? ''}:${params.tool}`)
       const shortHash = createHash('sha256').update(seed).digest('hex').slice(0, 6)
-      const maxFolderLen = Math.max(8, 48 - params.tool.length - shortHash.length - 2)
-      const folder = folderRaw.slice(0, maxFolderLen).replace(/-+$/g, '') || 'session'
-      targetId = `${params.tool}-${folder}-${shortHash}`.replace(/-+/g, '-').slice(0, 48)
-      defaultDisplay = params.displayName?.trim() || `${params.tool}:${folder} (${shortHash})`
+      const maxPrefixLen = Math.max(1, 48 - shortHash.length - 1)
+      const prefixBase = cleanBaseId.slice(0, maxPrefixLen).replace(/-+$/g, '') || params.tool
+      targetId = preferredBaseId
+        ? `${prefixBase}-${shortHash}`.slice(0, 48)
+        : `${prefixBase}-${shortHash}`.replace(/-+/g, '-').slice(0, 48)
+      defaultDisplay =
+        params.displayName?.trim() ||
+        (preferredBaseId ? `${preferredBaseId} (${shortHash})` : `${params.tool}:${baseFolder} (${shortHash})`)
     }
 
     const created = this.db.upsertAgent({

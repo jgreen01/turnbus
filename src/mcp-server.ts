@@ -10,12 +10,12 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getDefaultStateDir, readAgentToken } from './auth.ts'
-import { discoverLoadedCodexThreads } from './adapters/codex.ts'
 import { ToolType } from './db.ts'
 import {
   canonicalizePath,
+  discoverAgyAncestorProcess,
   discoverClaudeSessionByParentWalk,
-  isSameOrSubpath,
+  readProcStat,
 } from './roster.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -142,6 +142,8 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   let resolvedSessionId: string | null = null
   let sessionToken: string | null = null
   let rememberedNativeSessionId: string | null = null
+  let rememberedPid: number | null = process.ppid
+  let rememberedProcessStartedAt: string | null = null
   let channelCapable = false
   let initialCredsSent = false
 
@@ -195,25 +197,25 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         channelCapable = claudeSess.channelPushEnabled
       }
     } else if (tool === 'codex') {
-      nativeSessionId = process.env.CODEX_THREAD_ID ?? process.env.CODEX_SESSION_ID ?? null
-      if (!nativeSessionId) {
-        try {
-          const loaded = await discoverLoadedCodexThreads()
-          const canonCwd = canonicalizePath(effectiveCwd)
-          const matches = loaded.filter(t => {
-            const tc = canonicalizePath(t.cwd)
-            return canonCwd && tc && isSameOrSubpath(canonCwd, tc).match
-          })
-          if (matches.length === 1) {
-            nativeSessionId = matches[0].threadId
-            endpointKey = matches[0].endpointKey
-            effectiveCwd = matches[0].cwd || effectiveCwd
-          }
-        } catch {}
+      nativeSessionId =
+        process.env.CODEX_THREAD_ID ?? process.env.CODEX_SESSION_ID ?? rememberedNativeSessionId ?? null
+      const codexParentStat = readProcStat(process.ppid)
+      if (codexParentStat) {
+        processStartedAt = codexParentStat.starttime
       }
     } else if (tool === 'agy') {
-      nativeSessionId = rememberedNativeSessionId ?? discoverSingleAgyLockConversationId()
+      nativeSessionId =
+        rememberedNativeSessionId ??
+        process.env.ANTIGRAVITY_CONVERSATION_ID ??
+        discoverSingleAgyLockConversationId()
+      const agyProc = discoverAgyAncestorProcess(process.ppid)
+      if (agyProc) {
+        pid = agyProc.pid
+        processStartedAt = agyProc.starttime
+      }
     }
+    rememberedPid = pid
+    rememberedProcessStartedAt = processStartedAt
 
     const sendInitialCreds = !isHeartbeat && !initialCredsSent
     try {
@@ -234,7 +236,13 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       })
       if (reg?.ok !== false) {
         initialCredsSent = true
-        if (nativeSessionId) rememberedNativeSessionId = nativeSessionId
+        const boundNativeId =
+          typeof reg?.session?.native_session_id === 'string' && !reg.session.native_session_id.startsWith('pid:')
+            ? reg.session.native_session_id
+            : nativeSessionId && !nativeSessionId.startsWith('pid:')
+              ? nativeSessionId
+              : null
+        if (boundNativeId) rememberedNativeSessionId = boundNativeId
         if (reg?.agentId) resolvedAgentId = reg.agentId
         if (reg?.session?.id) resolvedSessionId = reg.session.id
         if (typeof reg?.sessionToken === 'string' && reg.sessionToken) sessionToken = reg.sessionToken
@@ -319,7 +327,6 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       })
       ws.on('close', () => {
         wsClient = null
-        sessionToken = null
         setTimeout(connectDaemonWs, 3000).unref?.()
       })
       ws.on('error', () => {})
@@ -464,7 +471,8 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
             display_name: { type: 'string', description: 'Human-friendly display name (e.g. "Atlas")' },
             set_workspace_default: {
               type: 'boolean',
-              description: 'Persist this handle as the default for (workspace, tool) across restarts (default true when agent_id is provided)',
+              description:
+                'Persist this handle as the default for (workspace, tool) across restarts (default false; without opting in, a new session starts with the default folder handle)',
             },
             native_session_id: { type: 'string', description: 'Optional native threadId / sessionId / conversationId' },
           },
@@ -472,7 +480,8 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       },
       {
         name: 'rename_agent',
-        description: 'Rename your agent handle, update your display name, or persist your handle as the workspace default.',
+        description:
+          'Rename your agent handle, update your display name, or optionally persist your handle as the workspace default.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -481,7 +490,8 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
             aliases: { type: 'array', items: { type: 'string' }, description: 'Optional alias handles' },
             set_workspace_default: {
               type: 'boolean',
-              description: 'Save this handle as the default for your current workspace and tool',
+              description:
+                'Save this handle as the default for your current workspace and tool across restarts (default false; without opting in, a new session starts with the default folder handle)',
             },
           },
         },
@@ -626,10 +636,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         const requestedNativeId = args.native_session_id
           ? String(args.native_session_id)
           : rememberedNativeSessionId
-        const setDefault =
-          args.set_workspace_default !== undefined
-            ? Boolean(args.set_workspace_default)
-            : Boolean(args.agent_id)
+        const setDefault = Boolean(args.set_workspace_default)
         const reg = await apiCall('/api/agents/register', 'POST', {
           tool,
           workspaceCwd,
@@ -637,6 +644,8 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           displayName: args.display_name ? String(args.display_name) : undefined,
           setWorkspaceDefault: setDefault,
           nativeSessionId: requestedNativeId,
+          pid: rememberedPid,
+          processStartedAt: rememberedProcessStartedAt,
           lsAddress: null,
           csrfToken: null,
           agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,
@@ -655,8 +664,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       }
 
       if (name === 'rename_agent') {
-        const setDefault =
-          args.set_workspace_default !== undefined ? Boolean(args.set_workspace_default) : true
+        const setDefault = Boolean(args.set_workspace_default)
         const res = await apiCall('/api/agents/rename', 'POST', {
           caller_id: resolvedAgentId,
           old_handle: resolvedAgentId,

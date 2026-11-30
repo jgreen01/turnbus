@@ -1017,6 +1017,51 @@ export class TurnBusDB {
     return row
   }
 
+  findCurrentSessionByPid(
+    tool: Exclude<ToolType, 'user'>,
+    pid: number,
+    processStartedAt: string,
+    now = Date.now()
+  ): AgentSessionRecord | null {
+    const row = this.db
+      .query(`
+        SELECT s.*
+        FROM agent_sessions s
+        JOIN agents a ON a.id = s.agent_id
+        WHERE a.tool = ?
+          AND s.pid = ?
+          AND s.process_started_at = ?
+          AND s.is_current = 1
+          AND s.lease_expires_at > ?
+        LIMIT 1
+      `)
+      .get(tool, pid, String(processStartedAt), now) as AgentSessionRecord | null
+    return row ?? null
+  }
+
+  getAgentProcessClaim(
+    agentId: string,
+    now = Date.now()
+  ): {
+    agentId: string
+    nativeSessionId: string
+    pid: number | null
+    processStartedAt: string | null
+    isProvisional: boolean
+    leaseExpiresAt: number
+  } | null {
+    const sess = this.getCurrentSession(agentId, now)
+    if (!sess) return null
+    return {
+      agentId: sess.agent_id,
+      nativeSessionId: sess.native_session_id,
+      pid: sess.pid,
+      processStartedAt: sess.process_started_at,
+      isProvisional: sess.native_session_id.startsWith('pid:'),
+      leaseExpiresAt: sess.lease_expires_at,
+    }
+  }
+
   expireStaleLeases(now = Date.now()): number {
     const res = this.db.query(`
       UPDATE agent_sessions

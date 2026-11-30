@@ -2,7 +2,7 @@
 import { basename } from 'node:path'
 import { getDefaultStateDir, initBusAuth, readAgentToken } from './auth.ts'
 import { ensureDaemonRunning } from './mcp-server.ts'
-import { canonicalizePath, discoverClaudeSessionByParentWalk } from './roster.ts'
+import { canonicalizePath, discoverAgyAncestorProcess, discoverClaudeSessionByParentWalk } from './roster.ts'
 
 async function main() {
   const args = process.argv.slice(2)
@@ -82,6 +82,7 @@ async function main() {
       process.env.ANTIGRAVITY_LS_ADDRESS &&
       process.env.ANTIGRAVITY_CSRF_TOKEN
     ) {
+      const agyProc = discoverAgyAncestorProcess(process.ppid)
       const reg = await api(
         '/api/agents/register',
         'POST',
@@ -91,6 +92,8 @@ async function main() {
           explicitAgentId: process.env.TURNBUS_HANDLE ?? undefined,
           displayName: process.env.TURNBUS_DISPLAY_NAME ?? undefined,
           nativeSessionId: process.env.ANTIGRAVITY_CONVERSATION_ID,
+          pid: agyProc?.pid ?? null,
+          processStartedAt: agyProc?.starttime ?? null,
           lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
           csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
           agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,

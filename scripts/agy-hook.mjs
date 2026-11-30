@@ -32,8 +32,45 @@ async function readHookStdin() {
   })
 }
 
+function readProcStat(pid) {
+  const statPath = `/proc/${pid}/stat`
+  if (!existsSync(statPath)) return null
+  try {
+    const raw = readFileSync(statPath, 'utf-8')
+    const closeParenIdx = raw.lastIndexOf(')')
+    if (closeParenIdx === -1) return null
+    const afterComm = raw.slice(closeParenIdx + 2).trim().split(/\s+/)
+    const ppid = Number(afterComm[1])
+    const starttime = afterComm[19]
+    if (!Number.isFinite(ppid) || !starttime) return null
+    return { ppid, starttime }
+  } catch {
+    return null
+  }
+}
+
+function discoverAgyAncestorProcess(startPid, maxDepth = 6) {
+  let currentPid = startPid
+  let firstStat = null
+  for (let depth = 0; depth < maxDepth && currentPid > 1; depth++) {
+    const stat = readProcStat(currentPid)
+    if (!stat) break
+    if (!firstStat) firstStat = { pid: currentPid, starttime: stat.starttime }
+    let comm = ''
+    let cmdline = ''
+    try { comm = readFileSync(`/proc/${currentPid}/comm`, 'utf-8').trim().toLowerCase() } catch {}
+    try { cmdline = readFileSync(`/proc/${currentPid}/cmdline`, 'utf-8').replace(/\0/g, ' ').trim().toLowerCase() } catch {}
+    if (comm === 'agy' || comm.includes('antigravity') || /(?:^|\s|\/)agy(?:\s|$)/.test(cmdline)) {
+      return { pid: currentPid, starttime: stat.starttime }
+    }
+    currentPid = stat.ppid
+  }
+  return firstStat
+}
+
 async function main() {
   const hookInput = await readHookStdin()
+  const agyProc = discoverAgyAncestorProcess(process.ppid)
   const convId = process.env.ANTIGRAVITY_CONVERSATION_ID || hookInput.conversationId
   const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS
   const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN
@@ -93,6 +130,8 @@ async function main() {
         explicitAgentId: process.env.TURNBUS_HANDLE ?? undefined,
         displayName: process.env.TURNBUS_DISPLAY_NAME ?? undefined,
         nativeSessionId: convId,
+        pid: agyProc?.pid ?? null,
+        processStartedAt: agyProc?.starttime ?? null,
         lsAddress,
         csrfToken,
         agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,

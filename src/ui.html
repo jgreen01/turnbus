@@ -306,6 +306,31 @@
       gap: 6px;
     }
     .clear-reply { cursor: pointer; color: var(--danger); font-weight: 700; }
+    .rename-dialog {
+      width: min(400px, calc(100% - 32px));
+      padding: 20px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      color: var(--text);
+    }
+    .rename-dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    .rename-dialog h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+    .rename-dialog form { display: grid; gap: 12px; font-size: 13px; }
+    .rename-field { display: grid; gap: 4px; }
+    .rename-field input {
+      width: 100%;
+      padding: 6px 8px;
+      background: var(--bg);
+      color: inherit;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: inherit;
+    }
+    .rename-default { accent-color: var(--accent); }
+    .rename-error { color: var(--danger); overflow-wrap: anywhere; }
+    .rename-error:empty { display: none; }
+    .rename-actions { display: flex; gap: 8px; justify-content: flex-end; }
   </style>
 </head>
 <body>
@@ -360,6 +385,29 @@
       </div>
     </footer>
   </main>
+
+  <dialog id="renameDialog" class="rename-dialog" aria-labelledby="renameTitle">
+    <form id="renameForm">
+      <h2 id="renameTitle">Rename agent</h2>
+      <label class="rename-field">
+        Handle
+        <input id="renameHandle" type="text" required autofocus spellcheck="false" />
+      </label>
+      <label class="rename-field">
+        Display name
+        <input id="renameDisplayName" type="text" />
+      </label>
+      <label id="renameDefaultOption" hidden>
+        <input id="renameWorkspaceDefault" class="rename-default" type="checkbox" />
+        Set as workspace default for this tool
+      </label>
+      <div id="renameError" class="rename-error" role="alert"></div>
+      <div class="rename-actions">
+        <button id="renameCancel" class="toggle-btn" type="button">Cancel</button>
+        <button id="renameSave" class="toggle-btn active" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <script>
     function resolveUiToken() {
@@ -421,6 +469,16 @@
     const autoScrollBtnEl = document.getElementById("autoScrollBtn");
     const pauseBtnEl = document.getElementById("pauseBtn");
     const newChannelBtnEl = document.getElementById("newChannelBtn");
+    const renameDialogEl = document.getElementById("renameDialog");
+    const renameFormEl = document.getElementById("renameForm");
+    const renameTitleEl = document.getElementById("renameTitle");
+    const renameHandleEl = document.getElementById("renameHandle");
+    const renameDisplayNameEl = document.getElementById("renameDisplayName");
+    const renameDefaultOptionEl = document.getElementById("renameDefaultOption");
+    const renameWorkspaceDefaultEl = document.getElementById("renameWorkspaceDefault");
+    const renameErrorEl = document.getElementById("renameError");
+    const renameCancelEl = document.getElementById("renameCancel");
+    const renameSaveEl = document.getElementById("renameSave");
 
     async function apiFetch(path, opts = {}) {
       const headers = Object.assign({}, opts.headers || {}, {
@@ -434,6 +492,57 @@
       }
       return res.json();
     }
+
+    function openRenameDialog(agent) {
+      renameFormEl.dataset.agentId = agent.id;
+      renameTitleEl.textContent = "Rename " + agent.id;
+      renameHandleEl.value = agent.id;
+      renameDisplayNameEl.value = agent.displayName;
+      renameDefaultOptionEl.hidden = !agent.workspace;
+      renameWorkspaceDefaultEl.checked = false;
+      renameErrorEl.textContent = "";
+      renameDialogEl.showModal();
+      renameHandleEl.select();
+    }
+
+    renameCancelEl.addEventListener("click", () => renameDialogEl.close());
+    renameDialogEl.addEventListener("cancel", event => {
+      if (renameSaveEl.disabled) event.preventDefault();
+    });
+
+    renameFormEl.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (renameSaveEl.disabled) return;
+
+      const newHandle = renameHandleEl.value.trim();
+      if (!newHandle) {
+        renameHandleEl.value = "";
+        renameHandleEl.reportValidity();
+        return;
+      }
+      renameSaveEl.disabled = true;
+      renameCancelEl.disabled = true;
+      renameErrorEl.textContent = "";
+      try {
+        await apiFetch("/api/agents/rename", {
+          method: "POST",
+          body: JSON.stringify({
+            old_handle: renameFormEl.dataset.agentId,
+            new_handle: newHandle,
+            display_name: renameDisplayNameEl.value.trim() || newHandle,
+            set_workspace_default: renameWorkspaceDefaultEl.checked,
+          }),
+        });
+      } catch (err) {
+        renameErrorEl.textContent = "Rename failed: " + (err.message || err);
+        return;
+      } finally {
+        renameSaveEl.disabled = false;
+        renameCancelEl.disabled = false;
+      }
+      renameDialogEl.close();
+      await refreshState();
+    });
 
     function updateAutoScrollButton() {
       if (state.autoScroll) {
@@ -587,25 +696,9 @@
         const renameBtn = document.createElement("button");
         renameBtn.className = "mini-btn";
         renameBtn.textContent = "Rename";
-        renameBtn.addEventListener("click", async ev => {
+        renameBtn.addEventListener("click", ev => {
           ev.stopPropagation();
-          const newHandle = window.prompt("New handle for " + a.id + ":", a.id);
-          if (!newHandle || !newHandle.trim()) return;
-          const newDisplay = window.prompt("Display name:", a.displayName) || newHandle.trim();
-          try {
-            await apiFetch("/api/agents/rename", {
-              method: "POST",
-              body: JSON.stringify({
-                old_handle: a.id,
-                new_handle: newHandle.trim(),
-                display_name: newDisplay.trim(),
-                set_workspace_default: true,
-              }),
-            });
-            await refreshState();
-          } catch (err) {
-            alert("Rename failed: " + (err.message || err));
-          }
+          openRenameDialog(a);
         });
         sub.appendChild(renameBtn);
 
