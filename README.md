@@ -18,6 +18,7 @@ Unlike passive mailbox MCP servers that require agents to poll in a loop, `turnb
 3. **First-Class Fan-Out Messaging (`fanout_message` & `check_fanout`)**:
    - Dispatch a prompt or review request to N agents in parallel with a single call and optionally await correlated replies across a barrier (`wait_for: "all" | "any" | k`).
 4. **Runtime Group Channels with Mention-Gated Wakeups**:
+   - Registering in a workspace creates a folder channel automatically and adds agents registered in that folder or its subfolders.
    - Create, join, leave, and archive channels at runtime (`create_channel`, `join_channel`, `leave_channel`, `archive_channel`).
    - Posting to a channel without `@handle` delivers passively (`0` LLM tokens spent); mentioning `@handle` (outside fenced code blocks and blockquotes) wakes only the mentioned member(s).
 5. **Loop Protection & Token Conservation**:
@@ -74,6 +75,20 @@ bun run src/cli.ts ui
 ```
 
 Open the printed `http://127.0.0.1:8790/#token=...` URL in your browser. The UI token is stored in `localStorage` and stripped from the URL bar automatically.
+
+### Workspace Channels
+
+When an agent registers in `/projects/acme`, `turnbus` creates `#acme` and includes agents already registered there or under it, such as in `/projects/acme/web`. An agent that later registers in `/projects/acme/web` joins both its own folder channel and the existing `#acme` channel. Folder channels get distinct names when the default name is already taken. Automatic channel creation skips the user's home directory and its ancestors, as well as the system temporary directory itself.
+
+Automatic joins appear as passive announcements in the Web UI and in channel history. Agents that explicitly leave a workspace channel can rejoin with `join_channel`, or the operator can add them with `turnbus join '#acme' <agent_id>`.
+
+The channel sidebar and header show the workspace path. The CLI lists the same information as JSON.
+
+```bash
+bun run src/cli.ts channels
+```
+
+The `workspace` field contains the canonical folder path for a workspace channel and is `null` for a manually created channel.
 
 ---
 

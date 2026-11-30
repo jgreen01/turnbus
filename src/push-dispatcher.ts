@@ -15,15 +15,39 @@ export interface PushDispatcherDeps {
   onDeliveryStateChange?: (deliveryId: number, messageId: string, recipientId: string, status: string) => void
 }
 
+const HOLD_STAGES = new Set([
+  'claude_channel_unavailable',
+  'missing_agy_credentials',
+  'thread_not_loaded',
+  'thread_not_loaded_after_steer',
+  'blocked_on_approval_or_input',
+])
+
 export class PushDispatcher {
   private readonly deps: PushDispatcherDeps
   private readonly activeRecipientLocks = new Set<string>()
   private readonly recipientWakeHistory = new Map<string, number[]>()
+  private readonly inFlightTasks = new Set<Promise<unknown>>()
   private lastCodexMcpReloadAt = 0
+  private stopped = false
   public paused = false
 
   constructor(deps: PushDispatcherDeps) {
     this.deps = deps
+  }
+
+  async shutdown(): Promise<void> {
+    this.stopped = true
+    if (this.inFlightTasks.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightTasks))
+    }
+  }
+
+  private trackTask<T>(promise: Promise<T>): Promise<T> {
+    this.inFlightTasks.add(promise)
+    return promise.finally(() => {
+      this.inFlightTasks.delete(promise)
+    })
   }
 
   private exceedsAgentReplyChainDepth(messageId: string): boolean {
@@ -44,33 +68,42 @@ export class PushDispatcher {
     return false
   }
 
-  private checkAndRecordWakeBudget(recipientId: string): boolean {
+  private hasWakeBudget(recipientId: string): boolean {
     const maxWakes = this.deps.maxWakesPerMinute ?? 15
+    const cutoff = Date.now() - 60_000
+    const prev = (this.recipientWakeHistory.get(recipientId) ?? []).filter(ts => ts > cutoff)
+    this.recipientWakeHistory.set(recipientId, prev)
+    return prev.length < maxWakes
+  }
+
+  private recordWake(recipientId: string): void {
     const now = Date.now()
     const cutoff = now - 60_000
     const prev = (this.recipientWakeHistory.get(recipientId) ?? []).filter(ts => ts > cutoff)
-    if (prev.length >= maxWakes) {
-      this.recipientWakeHistory.set(recipientId, prev)
-      return false
-    }
     prev.push(now)
     this.recipientWakeHistory.set(recipientId, prev)
-    return true
   }
 
   async reconcileCodexBindings(): Promise<void> {
+    if (this.stopped) return
+    return this.trackTask(this.reconcileCodexBindingsImpl())
+  }
+
+  private async reconcileCodexBindingsImpl(): Promise<void> {
     let threads = []
     try {
       threads = await discoverLoadedCodexThreads({ rpc: this.deps.codexRpc })
     } catch {
       return
     }
+    if (this.stopped) return
 
     if (!this.deps.codexRpc && threads.length > 0 && Date.now() - this.lastCodexMcpReloadAt > 60_000) {
       try {
         const { codexControlRpc } = await import('./adapters/codex.ts')
         let needsReload = false
         for (const t of threads) {
+          if (this.stopped) return
           const st = await codexControlRpc('mcpServerStatus/list', { threadId: t.threadId }, { timeoutMs: 2500 })
           const servers = Array.isArray(st?.result?.data) ? st.result.data : []
           const busEntry = servers.find((s: any) => s?.name === 'turnbus')
@@ -79,15 +112,17 @@ export class PushDispatcher {
             break
           }
         }
-        if (needsReload) {
+        if (needsReload && !this.stopped) {
           this.lastCodexMcpReloadAt = Date.now()
           await codexControlRpc('config/mcpServer/reload', {}, { timeoutMs: 5000 })
         }
       } catch {}
     }
+    if (this.stopped) return
 
     const codexAgents = this.deps.db.listAgents().filter(a => a.tool === 'codex')
     for (const agent of codexAgents) {
+      if (this.stopped) return
       try {
         const currentSess = this.deps.db.getCurrentSession(agent.id)
         if (currentSess) {
@@ -140,6 +175,12 @@ export class PushDispatcher {
   }
 
   async dispatchPending(recipientId?: string): Promise<number> {
+    if (this.stopped || this.paused) return 0
+    return this.trackTask(this.dispatchPendingImpl(recipientId))
+  }
+
+  private async dispatchPendingImpl(recipientId?: string): Promise<number> {
+    if (this.stopped || this.paused) return 0
     const targets = recipientId
       ? [recipientId.toLowerCase()]
       : this.deps.db
@@ -150,10 +191,11 @@ export class PushDispatcher {
     let processedCount = 0
     await Promise.all(
       targets.map(async target => {
-        if (this.activeRecipientLocks.has(target)) return
+        if (this.stopped || this.paused || this.activeRecipientLocks.has(target)) return
         this.activeRecipientLocks.add(target)
         try {
           for (let step = 0; step < 5; step++) {
+            if (this.stopped || this.paused) break
             const claimed = this.deps.db.claimDeliveriesForDispatch({
               recipientId: target,
               limit: 1,
@@ -171,7 +213,14 @@ export class PushDispatcher {
     return processedCount
   }
 
-  private holdInInbox(item: ClaimedDelivery, stage: string, retryDelayMs: number, error?: string): void {
+  private holdInInbox(
+    item: ClaimedDelivery,
+    stage: string,
+    retryDelayMs: number,
+    error?: string,
+    disableWake = false
+  ): void {
+    if (this.stopped) return
     this.deps.db.completeDeliveryAttempt({
       deliveryId: item.delivery.id,
       claimToken: item.claimToken,
@@ -179,6 +228,8 @@ export class PushDispatcher {
       stage,
       error: error ?? null,
       retryDelayMs,
+      holdInInbox: true,
+      disableWake,
     })
   }
 
@@ -192,7 +243,12 @@ export class PushDispatcher {
       error?: string
     }
   ): void {
-    this.deps.db.completeDeliveryAttempt({
+    if (this.stopped) return
+    const isHoldStage = res.outcome === 'definitely_not_accepted' && HOLD_STAGES.has(res.stage)
+    if (!isHoldStage) {
+      this.recordWake(recipientId)
+    }
+    const updated = this.deps.db.completeDeliveryAttempt({
       deliveryId: item.delivery.id,
       claimToken: item.claimToken,
       outcome: res.outcome,
@@ -200,16 +256,18 @@ export class PushDispatcher {
       nativeReceipt: res.receipt,
       error: res.error ?? null,
       retryDelayMs: res.outcome === 'definitely_not_accepted' ? 15_000 : null,
+      holdInInbox: isHoldStage,
     })
     this.deps.onDeliveryStateChange?.(
       item.delivery.id,
       item.message.id,
       recipientId,
-      res.outcome === 'accepted' ? 'pushed' : res.outcome === 'unknown' ? 'unknown' : 'queued'
+      updated?.status ?? (res.outcome === 'accepted' ? 'pushed' : res.outcome === 'unknown' ? 'unknown' : 'queued')
     )
   }
 
   private async dispatchOne(item: ClaimedDelivery): Promise<void> {
+    if (this.stopped) return
     if (this.paused) {
       this.holdInInbox(item, 'dispatcher_paused', 15_000, 'Push dispatcher is paused; message held in inbox')
       return
@@ -217,7 +275,7 @@ export class PushDispatcher {
 
     const agent = this.deps.db.getAgent(item.delivery.recipient_id)
     if (!agent || agent.tool === 'user') {
-      this.holdInInbox(item, 'no_push_for_user', 60_000)
+      this.holdInInbox(item, 'no_push_for_user', 60_000, undefined, true)
       return
     }
 
@@ -226,12 +284,13 @@ export class PushDispatcher {
         item,
         'agent_chain_depth_exceeded',
         60_000,
-        `Agent-only reply chain depth exceeded max (${this.deps.maxAgentReplyDepth ?? 10}); held in inbox`
+        `Agent-only reply chain depth exceeded max (${this.deps.maxAgentReplyDepth ?? 10}); held in inbox`,
+        true
       )
       return
     }
 
-    if (!this.checkAndRecordWakeBudget(agent.id)) {
+    if (!this.hasWakeBudget(agent.id)) {
       this.holdInInbox(
         item,
         'wake_rate_limited',
@@ -272,6 +331,7 @@ export class PushDispatcher {
       let session = latestSession ?? item.session
       if (!session) {
         await this.reconcileCodexBindings()
+        if (this.stopped) return
         session = this.deps.db.getCurrentSession(agent.id)
       }
       if (!session || !session.native_session_id) {
@@ -290,6 +350,7 @@ export class PushDispatcher {
         nativeClientMessageId: item.nativeClientMessageId,
         rpc: this.deps.codexRpc,
         onStageCheckpoint: (stage, receipt) => {
+          if (this.stopped) return
           this.deps.db.checkpointAttemptStage({
             claimToken: item.claimToken,
             stage,

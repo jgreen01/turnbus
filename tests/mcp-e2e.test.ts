@@ -6,11 +6,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startTurnBusDaemon } from '../src/daemon.ts'
 
+const noopCodexRpc = async (method: string) => {
+  if (method === 'thread/loaded/list') {
+    return { requestSent: true, result: { data: [], nextCursor: null } }
+  }
+  return { requestSent: false, result: {} }
+}
+
 describe('stdio MCP server & CLI end-to-end integration', () => {
   test('connects stdio MCP client for whoami, rename_agent, runtime channels, and fanout_message', async () => {
     const tmpStateDir = join(tmpdir(), `turnbus-mcp-e2e-${Date.now()}`)
     mkdirSync(tmpStateDir, { recursive: true })
-    const daemon = startTurnBusDaemon({ port: 0, stateDir: tmpStateDir, reconcileIntervalMs: 0 })
+    const daemon = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
     const baseUrl = `http://127.0.0.1:${daemon.port}`
 
     daemon.db.upsertAgent({ id: 'alice', tool: 'claude' })
@@ -24,6 +36,7 @@ describe('stdio MCP server & CLI end-to-end integration', () => {
         args: [mcpEntry, '--tool', 'claude', '--handle', 'eve', '--display-name', 'Eve', '--daemon-url', baseUrl],
         env: {
           ...process.env,
+          HOME: tmpStateDir,
           TURNBUS_STATE_DIR: tmpStateDir,
           TURNBUS_TOKEN: daemon.auth.agentToken,
         },
@@ -78,7 +91,12 @@ describe('stdio MCP server & CLI end-to-end integration', () => {
   test('runs turnbus CLI commands for UI URL, fanout, operator --for inbox read, and pause/unpause', async () => {
     const tmpStateDir = join(tmpdir(), `turnbus-cli-e2e-${Date.now()}`)
     mkdirSync(tmpStateDir, { recursive: true })
-    const daemon = startTurnBusDaemon({ port: 0, stateDir: tmpStateDir, reconcileIntervalMs: 0 })
+    const daemon = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
     const baseUrl = `http://127.0.0.1:${daemon.port}`
     const agentHeaders = {
       Host: `127.0.0.1:${daemon.port}`,

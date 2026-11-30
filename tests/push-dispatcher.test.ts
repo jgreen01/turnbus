@@ -154,6 +154,25 @@ describe('PushDispatcher & platform push adapters', () => {
     expect(dw3.status).toBe('queued')
     expect(dw3.last_error).toContain('Wake rate limit exceeded')
 
+    // 3. Paused or poll-only/unbound holds never exhaust MAX_PUSH_ATTEMPTS across >5 cycles
+    db.upsertAgent({ id: 'carol', tool: 'agy', workspace: '/tmp/agy-ws' })
+    const heldMsg = db.sendDirectMessage({ senderId: 'alice', recipientId: 'carol', body: 'held until registered' })
+    dispatcher.paused = true
+    for (let i = 0; i < 7; i++) {
+      await dispatcher.dispatchPending('carol')
+    }
+    dispatcher.paused = false
+    for (let i = 0; i < 7; i++) {
+      db.db.query('UPDATE deliveries SET next_retry_at = 0 WHERE id = ?').run(heldMsg.delivery.id)
+      await dispatcher.dispatchPending('carol')
+    }
+    const heldDeliv = db.db.query('SELECT status, attempt_count FROM deliveries WHERE id = ?').get(
+      heldMsg.delivery.id
+    ) as { status: string; attempt_count: number }
+    expect(heldDeliv.status).toBe('queued')
+    expect(heldDeliv.attempt_count).toBe(0)
+    expect(db.readInbox({ recipientId: 'carol', autoAck: false })).toHaveLength(1)
+
     db.close()
   })
 })

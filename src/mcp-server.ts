@@ -3,6 +3,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import WebSocket from 'ws'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -96,14 +97,13 @@ export async function ensureDaemonRunning(daemonUrl: string): Promise<boolean> {
   const daemonScript = join(__dirname, 'daemon.ts')
   try {
     const urlObj = new URL(daemonUrl)
-    const proc = Bun.spawn([process.execPath, daemonScript], {
+    const proc = spawn(process.execPath, [daemonScript], {
+      detached: true,
+      stdio: 'ignore',
       env: {
         ...process.env,
         TURNBUS_PORT: urlObj.port || '8790',
       },
-      stdout: 'ignore',
-      stderr: 'ignore',
-      stdin: 'ignore',
     })
     proc.unref()
   } catch {}

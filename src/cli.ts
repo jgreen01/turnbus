@@ -94,10 +94,11 @@ async function main() {
           lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
           csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
           agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,
+          allowRebind: true,
           issueSessionToken: false,
         },
         undefined,
-        false
+        true
       ).catch(() => null)
       if (reg?.sessionToken) sessionToken = reg.sessionToken
       if (reg?.agentId) registeredAgentId = reg.agentId
@@ -113,10 +114,11 @@ async function main() {
           explicitAgentId: process.env.TURNBUS_HANDLE ?? undefined,
           displayName: process.env.TURNBUS_DISPLAY_NAME ?? undefined,
           nativeSessionId: process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID,
+          allowRebind: true,
           issueSessionToken: false,
         },
         undefined,
-        false
+        true
       ).catch(() => null)
       if (reg?.sessionToken) sessionToken = reg.sessionToken
       if (reg?.agentId) registeredAgentId = reg.agentId
@@ -127,7 +129,17 @@ async function main() {
 
   if (cmd === 'register') {
     const regRes = await autoRegisterCurrentEnv()
-    console.log(JSON.stringify({ ok: true, caller: regRes?.agentId ?? inferCaller() }, null, 2))
+    console.log(
+      JSON.stringify(
+        {
+          ok: regRes?.ok ?? true,
+          caller: regRes?.agentId ?? inferCaller(),
+          conflict: regRes?.conflict ?? null,
+        },
+        null,
+        2
+      )
+    )
     return
   }
 
@@ -376,7 +388,7 @@ Commands:
   turnbus ui                                                   Print tokenized Web UI URL
   turnbus agents                                               List all registered agents and status
   turnbus rename <old> <new> [--display-name <name>] [--default] Rename agent handle / set display name
-  turnbus channels                                             List all group channels
+  turnbus channels                                             List group channels and their workspace paths as JSON
   turnbus create-channel <#channel> [--desc <text>]            Create a runtime group channel
   turnbus join <#channel> [agent_id] [--wake mention|always]   Add an agent to a channel
   turnbus leave <#channel> [agent_id]                          Remove an agent from a channel

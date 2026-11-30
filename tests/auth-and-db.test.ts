@@ -144,6 +144,9 @@ describe('TurnBusDB direct messaging, waits, and revisions', () => {
       newBody: 'Ping v2 (edited)',
     })
     expect(rev.revisionId).toBeGreaterThan(0)
+    expect(db.readInbox({ recipientId: 'bob', autoAck: false })[0].message.body).toBe('Ping v2 (edited)')
+    const revisions = db.listMessageRevisions(sent.message.id)
+    expect(revisions.map(r => r.body)).toEqual(['Ping v1', 'Ping v2 (edited)'])
 
     const reply = db.sendDirectMessage({
       senderId: 'bob',
@@ -156,6 +159,31 @@ describe('TurnBusDB direct messaging, waits, and revisions', () => {
     const claimed = db.claimReservedWaitReply(sent.waitId!)
     expect(claimed?.id).toBe(reply.message.id)
     db.completeWaitReplyHandoff(sent.waitId!)
+
+    // Renaming an agent that authored message_revisions must succeed without FK errors
+    const renamed = db.renameAgent({ oldId: 'alice', newId: 'alicia', displayName: 'Alicia' })
+    expect(renamed.id).toBe('alicia')
+    expect(db.listMessageRevisions(sent.message.id).every(r => r.editor_id === 'alicia')).toBe(true)
+
+    // Deliveries whose active push exhausted MAX_PUSH_ATTEMPTS ('failed') remain readable & ackable in inbox
+    const failDm = db.sendDirectMessage({ senderId: 'alicia', recipientId: 'bob', body: 'Fallback to inbox' })
+    for (let i = 0; i < 5; i++) {
+      const [c] = db.claimDeliveriesForDispatch({ recipientId: 'bob', now: Date.now() + i * 60_000 })
+      db.completeDeliveryAttempt({
+        deliveryId: c.delivery.id,
+        claimToken: c.claimToken,
+        outcome: 'definitely_not_accepted',
+        stage: 'agentapi_nonzero_exit',
+        error: 'transport error',
+        retryDelayMs: 5000,
+      })
+    }
+    const failedDeliv = db.db.query('SELECT status FROM deliveries WHERE id = ?').get(failDm.delivery.id) as {
+      status: string
+    }
+    expect(failedDeliv.status).toBe('failed')
+    const inboxItems = db.readInbox({ recipientId: 'bob', autoAck: true })
+    expect(inboxItems.some(item => item.message.id === failDm.message.id)).toBe(true)
 
     db.close()
   })

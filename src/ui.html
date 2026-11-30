@@ -106,6 +106,20 @@
       justify-content: space-between;
       gap: 6px;
     }
+    .workspace-path {
+      display: block;
+      width: fit-content;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 6px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--muted);
+      font-family: monospace;
+      font-size: 11px;
+    }
     .tool-badge {
       font-size: 10px;
       padding: 1px 6px;
@@ -126,6 +140,7 @@
     }
     .main {
       flex: 1;
+      min-width: 0;
       display: flex;
       flex-direction: column;
       height: 100vh;
@@ -139,6 +154,7 @@
       justify-content: space-between;
       gap: 12px;
     }
+    .topbar-view { min-width: 0; }
     .topbar-title { font-size: 15px; font-weight: 700; }
     .topbar-sub { font-size: 12px; color: var(--muted); }
     .topbar-actions {
@@ -209,6 +225,17 @@
       line-height: 1.45;
       color: var(--text);
     }
+    .join-event {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      padding: 4px 14px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .join-event-text { overflow-wrap: anywhere; }
+    .join-event time { white-space: nowrap; }
     .status-pill {
       font-size: 10px;
       padding: 1px 6px;
@@ -305,7 +332,7 @@
 
   <main class="main">
     <header class="topbar">
-      <div>
+      <div class="topbar-view">
         <div id="viewTitle" class="topbar-title">All Activity (Firehose)</div>
         <div id="viewSub" class="topbar-sub">Showing all direct, fan-out, and channel messages</div>
       </div>
@@ -475,25 +502,36 @@
       }
     });
 
-    function setFilter(type, id) {
-      state.filterType = type;
-      state.filterId = id;
-      state.lastRenderedSeq = -1;
-      filterAllEl.className = "nav-item" + (type === "all" ? " active" : "");
+    function renderViewHeading() {
+      const { filterType: type, filterId: id } = state;
+      const workspace = type === "channel" && state.channels.find(c => c.id === id)?.workspace;
+      viewSubEl.classList.toggle("workspace-path", Boolean(workspace));
+      viewSubEl.title = workspace || "";
       if (type === "all") {
         viewTitleEl.textContent = "All Activity (Firehose)";
         viewSubEl.textContent = "Showing all direct, fan-out, and channel messages";
       } else if (type === "agent") {
         viewTitleEl.textContent = "Conversation with " + id;
         viewSubEl.textContent = "Showing DMs and fan-outs involving " + id;
+      } else if (type === "channel") {
+        viewTitleEl.textContent = "Channel " + id;
+        viewSubEl.textContent = workspace || "Group channel messages";
+      }
+    }
+
+    function setFilter(type, id) {
+      state.filterType = type;
+      state.filterId = id;
+      state.lastRenderedSeq = -1;
+      filterAllEl.className = "nav-item" + (type === "all" ? " active" : "");
+      if (type === "agent") {
         targetSelectEl.value = "dm:" + id;
         fanoutBoxEl.style.display = "none";
       } else if (type === "channel") {
-        viewTitleEl.textContent = "Channel " + id;
-        viewSubEl.textContent = "Group channel messages";
         targetSelectEl.value = "channel:" + id;
         fanoutBoxEl.style.display = "none";
       }
+      renderViewHeading();
       renderSidebar();
       renderStream(true);
     }
@@ -591,6 +629,13 @@
         sub.textContent = "Members: " + (c.members || []).join(", ");
 
         item.appendChild(row);
+        if (c.workspace) {
+          const workspace = document.createElement("span");
+          workspace.className = "workspace-path";
+          workspace.textContent = c.workspace;
+          workspace.title = c.workspace;
+          item.appendChild(workspace);
+        }
         item.appendChild(sub);
         channelListEl.appendChild(item);
       }
@@ -640,6 +685,15 @@
       }
     }
 
+    function isJoinAnnouncement(message) {
+      if (!message.channel_id || !message.metadata) return false;
+      try {
+        return JSON.parse(message.metadata)?.system_event?.type === "member_joined";
+      } catch {
+        return false;
+      }
+    }
+
     function renderStream(forceScrollIfEnabled = false) {
       const prevScrollTop = streamEl.scrollTop;
       streamEl.textContent = "";
@@ -656,7 +710,24 @@
 
       let maxSeq = state.lastRenderedSeq;
       for (const m of filtered) {
+        const isJoin = isJoinAnnouncement(m);
+        if (isJoin && state.filterType === "agent") continue;
         if (typeof m.seq === "number" && m.seq > maxSeq) maxSeq = m.seq;
+        if (isJoin) {
+          const event = document.createElement("div");
+          event.className = "join-event";
+          const body = document.createElement("span");
+          body.className = "join-event-text";
+          body.textContent = m.body;
+          const time = document.createElement("time");
+          const createdAt = new Date(m.created_at);
+          time.dateTime = createdAt.toISOString();
+          time.textContent = createdAt.toLocaleTimeString();
+          event.append(body, time);
+          streamEl.appendChild(event);
+          continue;
+        }
+
         const card = document.createElement("div");
         card.className = "msg-card";
 
@@ -819,6 +890,7 @@
         state.channels = data.channels || [];
         state.messages = data.messages || [];
         updatePauseButton();
+        renderViewHeading();
         renderSidebar();
         renderStream(false);
       } catch (err) {

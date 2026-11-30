@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite'
-import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, relative, resolve } from 'node:path'
 import { ensureStateDir } from './auth.ts'
 
 export type ToolType = 'claude' | 'codex' | 'agy' | 'user'
@@ -79,6 +81,74 @@ export interface ClaimedDelivery {
 export const MAX_MESSAGE_BYTES = 256 * 1024
 export const DEFAULT_SESSION_LEASE_MS = 60_000
 export const MAX_PUSH_ATTEMPTS = 5
+
+export function canonicalizePath(inputPath: string | null | undefined): string | null {
+  if (!inputPath) return null
+  const trimmed = inputPath.trim()
+  if (!trimmed) return null
+  try {
+    if (existsSync(trimmed)) {
+      return realpathSync(trimmed)
+    }
+  } catch {}
+  const resolved = resolve(trimmed)
+  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved
+}
+
+export const canonicalizeWorkspace = canonicalizePath
+
+export function isSameOrSubpath(childPath: string, parentWorkspace: string): { match: boolean; exact: boolean } {
+  const canonChild = canonicalizePath(childPath)
+  const canonParent = canonicalizePath(parentWorkspace)
+  if (!canonChild || !canonParent) return { match: false, exact: false }
+  if (canonChild === canonParent) return { match: true, exact: true }
+  const prefix = canonParent === '/' ? '/' : canonParent + '/'
+  if (canonChild.startsWith(prefix)) return { match: true, exact: false }
+  return { match: false, exact: false }
+}
+
+export function isBroadRootWorkspace(inputPath: string): boolean {
+  const canonPath = canonicalizePath(inputPath)
+  if (!canonPath || canonPath === '/') return true
+  const canonHome = canonicalizePath(homedir())
+  if (canonHome && isSameOrSubpath(canonHome, canonPath).match) return true
+  const canonTmp = canonicalizePath(tmpdir())
+  if (canonTmp && canonPath === canonTmp) return true
+  return false
+}
+
+export function workspaceChannelSlug(workspacePath: string, takenIds?: Set<string>): string {
+  const canon = canonicalizePath(workspacePath) ?? workspacePath
+  const shortHash = createHash('sha256').update(canon).digest('hex').slice(0, 6)
+  const rawBase = basename(canon)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+
+  const hasValidStart = rawBase.length > 0 && /^[a-z0-9]/.test(rawBase)
+  const baseSlug = hasValidStart ? rawBase.slice(0, 48).replace(/[-_]+$/g, '') : `ws-${shortHash}`
+  const primary = `#${baseSlug}`
+
+  const isTaken = (candidate: string): boolean => {
+    if (candidate === '#general') return true
+    return Boolean(takenIds?.has(candidate))
+  }
+
+  if (!isTaken(primary)) return primary
+
+  const hashBase = (hasValidStart ? rawBase : 'ws').slice(0, 41).replace(/[-_]+$/g, '') || 'ws'
+  const hashed = `#${hashBase}-${shortHash}`
+  if (!isTaken(hashed)) return hashed
+
+  for (let i = 2; i < 1000; i++) {
+    const suffix = `-${shortHash}-${i}`
+    const prefix = (hasValidStart ? rawBase : 'ws').slice(0, Math.max(1, 48 - suffix.length)).replace(/[-_]+$/g, '') || 'ws'
+    const candidate = `#${prefix}${suffix}`
+    if (!isTaken(candidate)) return candidate
+  }
+  return `#ws-${randomUUID().slice(0, 8)}`
+}
 
 export function normalizeChannelId(raw: string): string {
   const clean = raw.trim().toLowerCase().replace(/^#+/, '')
@@ -182,6 +252,7 @@ export class TurnBusDB {
       CREATE TABLE IF NOT EXISTS channels (
         id TEXT PRIMARY KEY,
         description TEXT NOT NULL DEFAULT '',
+        workspace TEXT,
         archived_at INTEGER,
         created_at INTEGER NOT NULL
       );
@@ -190,6 +261,13 @@ export class TurnBusDB {
         channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
         agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
         wake_mode TEXT NOT NULL DEFAULT 'mention' CHECK(wake_mode IN ('mention', 'always', 'passive')),
+        PRIMARY KEY (channel_id, agent_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_opt_outs (
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
         PRIMARY KEY (channel_id, agent_id)
       );
 
@@ -293,6 +371,13 @@ export class TurnBusDB {
     try {
       this.db.exec(`ALTER TABLE agent_sessions ADD COLUMN session_token_hash TEXT`)
     } catch {}
+    try {
+      this.db.exec(`ALTER TABLE channels ADD COLUMN workspace TEXT`)
+    } catch {}
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_workspace
+        ON channels(workspace) WHERE workspace IS NOT NULL
+    `)
 
     // Always ensure the human 'user' operator handle exists
     const now = Date.now()
@@ -410,8 +495,11 @@ export class TurnBusDB {
         this.db.query(`UPDATE agent_sessions SET agent_id = ? WHERE agent_id = ?`).run(targetId, oldId)
         this.db.query(`UPDATE OR IGNORE channel_members SET agent_id = ? WHERE agent_id = ?`).run(targetId, oldId)
         this.db.query(`DELETE FROM channel_members WHERE agent_id = ?`).run(oldId)
+        this.db.query(`UPDATE OR IGNORE channel_opt_outs SET agent_id = ? WHERE agent_id = ?`).run(targetId, oldId)
+        this.db.query(`DELETE FROM channel_opt_outs WHERE agent_id = ?`).run(oldId)
         this.db.query(`UPDATE messages SET sender_id = ? WHERE sender_id = ?`).run(targetId, oldId)
         this.db.query(`UPDATE messages SET recipient_id = ? WHERE recipient_id = ?`).run(targetId, oldId)
+        this.db.query(`UPDATE message_revisions SET editor_id = ? WHERE editor_id = ?`).run(targetId, oldId)
         this.db.query(`UPDATE fanouts SET sender_id = ? WHERE sender_id = ?`).run(targetId, oldId)
         this.db.query(`UPDATE deliveries SET recipient_id = ? WHERE recipient_id = ?`).run(targetId, oldId)
         this.db.query(`UPDATE reply_waits SET caller_agent_id = ? WHERE caller_agent_id = ?`).run(targetId, oldId)
@@ -494,6 +582,7 @@ export class TurnBusDB {
         throw new Error(`Channel '${chanId}' is archived`)
       }
       const mode: WakeMode = wakeMode ?? (handle === 'user' ? 'passive' : 'mention')
+      this.db.query(`DELETE FROM channel_opt_outs WHERE channel_id = ? AND agent_id = ?`).run(chanId, handle)
       this.db.query(`
         INSERT INTO channel_members (channel_id, agent_id, wake_mode)
         VALUES (?, ?, ?)
@@ -504,11 +593,28 @@ export class TurnBusDB {
     return tx()
   }
 
-  leaveChannel(channelId: string, agentId: string): boolean {
+  leaveChannel(channelId: string, agentId: string, now = Date.now()): boolean {
     const chanId = normalizeChannelId(channelId)
     const handle = normalizeHandle(agentId)
-    const res = this.db.query(`DELETE FROM channel_members WHERE channel_id = ? AND agent_id = ?`).run(chanId, handle)
-    return res.changes > 0
+    const tx = this.db.transaction(() => {
+      const res = this.db
+        .query(`DELETE FROM channel_members WHERE channel_id = ? AND agent_id = ?`)
+        .run(chanId, handle)
+      if (res.changes > 0 && handle !== 'user') {
+        const chan = this.db
+          .query(`SELECT workspace FROM channels WHERE id = ?`)
+          .get(chanId) as { workspace: string | null } | null
+        if (chan?.workspace) {
+          this.db.query(`
+            INSERT INTO channel_opt_outs (channel_id, agent_id, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(channel_id, agent_id) DO UPDATE SET created_at = excluded.created_at
+          `).run(chanId, handle, now)
+        }
+      }
+      return res.changes > 0
+    })
+    return tx()
   }
 
   setChannelWakeMode(channelId: string, agentId: string, wakeMode: WakeMode): void {
@@ -535,6 +641,7 @@ export class TurnBusDB {
     const c = this.db.query(`SELECT * FROM channels WHERE id = ?`).get(chanId) as {
       id: string
       description: string
+      workspace: string | null
       archived_at: number | null
       created_at: number
     } | null
@@ -545,6 +652,7 @@ export class TurnBusDB {
     return {
       id: c.id,
       description: c.description,
+      workspace: c.workspace ?? null,
       archived: c.archived_at !== null,
       archived_at: c.archived_at,
       members: members.map(m => m.agent_id),
@@ -559,6 +667,159 @@ export class TurnBusDB {
         : this.db.query(`SELECT id FROM channels WHERE archived_at IS NULL ORDER BY id ASC`).all()
     ) as Array<{ id: string }>
     return rows.map(r => this.getChannel(r.id)!)
+  }
+
+  getWorkspaceChannel(workspacePath: string) {
+    const canon = canonicalizePath(workspacePath)
+    if (!canon) return null
+    const row = this.db.query(`SELECT id FROM channels WHERE workspace = ?`).get(canon) as { id: string } | null
+    return row ? this.getChannel(row.id) : null
+  }
+
+  syncWorkspaceChannels(
+    agentId: string,
+    options: { workspace?: string | null; announce?: boolean; now?: number } = {}
+  ): {
+    created: string[]
+    joined: Array<{ channelId: string; agentId: string }>
+    announcements: string[]
+  } {
+    const now = options.now ?? Date.now()
+    const announce = options.announce !== false
+    const handle = normalizeHandle(agentId)
+
+    const tx = this.db.transaction(() => {
+      const triggerAgent = this.getAgent(handle)
+      if (!triggerAgent || triggerAgent.tool === 'user') {
+        return { created: [], joined: [], announcements: [] }
+      }
+
+      const rawWs = options.workspace !== undefined ? options.workspace : triggerAgent.workspace
+      const canonWs = canonicalizePath(rawWs)
+      if (!canonWs || isBroadRootWorkspace(canonWs)) {
+        return { created: [], joined: [], announcements: [] }
+      }
+
+      const created: string[] = []
+      const joined: Array<{ channelId: string; agentId: string }> = []
+      const announcements: string[] = []
+      const joinsByChannel = new Map<string, { workspace: string; agents: string[] }>()
+
+      const isOptedOut = (channelId: string, targetAgentId: string): boolean => {
+        return Boolean(
+          this.db
+            .query(`SELECT 1 FROM channel_opt_outs WHERE channel_id = ? AND agent_id = ?`)
+            .get(channelId, targetAgentId)
+        )
+      }
+
+      const tryAutoJoin = (channelId: string, channelWorkspace: string, targetAgentId: string): boolean => {
+        if (targetAgentId === 'user' || isOptedOut(channelId, targetAgentId)) return false
+        const res = this.db
+          .query(`INSERT OR IGNORE INTO channel_members (channel_id, agent_id, wake_mode) VALUES (?, ?, 'mention')`)
+          .run(channelId, targetAgentId)
+        if (res.changes === 1) {
+          joined.push({ channelId, agentId: targetAgentId })
+          let entry = joinsByChannel.get(channelId)
+          if (!entry) {
+            entry = { workspace: channelWorkspace, agents: [] }
+            joinsByChannel.set(channelId, entry)
+          }
+          entry.agents.push(targetAgentId)
+          return true
+        }
+        return false
+      }
+
+      // Step A: Ensure workspace channel for canonWs (respecting archived_at) & sweep all agents in canonWs or subfolders
+      let ownChan = this.db
+        .query(`SELECT id, workspace, archived_at FROM channels WHERE workspace = ?`)
+        .get(canonWs) as { id: string; workspace: string; archived_at: number | null } | null
+
+      if (!ownChan) {
+        const takenRows = this.db.query(`SELECT id FROM channels`).all() as Array<{ id: string }>
+        const takenIds = new Set(takenRows.map(r => r.id))
+        const chanId = workspaceChannelSlug(canonWs, takenIds)
+        this.db.query(`
+          INSERT INTO channels (id, description, workspace, archived_at, created_at)
+          VALUES (?, ?, ?, NULL, ?)
+        `).run(chanId, `Workspace channel for ${canonWs}`, canonWs, now)
+        this.db.query(`
+          INSERT OR IGNORE INTO channel_members (channel_id, agent_id, wake_mode)
+          VALUES (?, 'user', 'passive')
+        `).run(chanId)
+        ownChan = { id: chanId, workspace: canonWs, archived_at: null }
+        created.push(chanId)
+      }
+
+      if (ownChan.archived_at === null) {
+        tryAutoJoin(ownChan.id, ownChan.workspace, handle)
+
+        const allAgents = this.db
+          .query(`SELECT id, workspace FROM agents WHERE tool != 'user' AND workspace IS NOT NULL ORDER BY id ASC`)
+          .all() as Array<{ id: string; workspace: string }>
+        for (const a of allAgents) {
+          if (a.id === handle) continue
+          if (isSameOrSubpath(a.workspace, ownChan.workspace).match) {
+            tryAutoJoin(ownChan.id, ownChan.workspace, a.id)
+          }
+        }
+      }
+
+      // Step B: Auto-join triggering agent into any existing active ancestor workspace channels
+      const activeWorkspaceChannels = this.db
+        .query(`SELECT id, workspace FROM channels WHERE workspace IS NOT NULL AND archived_at IS NULL AND workspace != ? ORDER BY id ASC`)
+        .all(canonWs) as Array<{ id: string; workspace: string }>
+
+      for (const anc of activeWorkspaceChannels) {
+        if (isSameOrSubpath(canonWs, anc.workspace).match) {
+          tryAutoJoin(anc.id, anc.workspace, handle)
+        }
+      }
+
+      // Step C: Post one coalesced 0-token system announcement per channel that gained members
+      if (announce) {
+        for (const [channelId, info] of joinsByChannel.entries()) {
+          if (info.agents.length === 0) continue
+          const isTriggerMember = Boolean(
+            this.db
+              .query(`SELECT 1 FROM channel_members WHERE channel_id = ? AND agent_id = ?`)
+              .get(channelId, handle)
+          )
+          const posterId = isTriggerMember ? handle : info.agents[0]
+          let body: string
+          if (info.agents.length === 1) {
+            const joinedAgent = this.getAgent(info.agents[0])
+            const joinedWs = canonicalizePath(joinedAgent?.workspace ?? canonWs) ?? canonWs
+            const rel = relative(info.workspace, joinedWs)
+            const locSuffix = rel && rel !== '' && !rel.startsWith('..') ? ` (subfolder: ${rel})` : ''
+            body = joinedAgent
+              ? `${joinedAgent.display_name} (${joinedAgent.id}, ${joinedAgent.tool}) joined ${channelId}${locSuffix}`
+              : `${info.agents[0]} joined ${channelId}${locSuffix}`
+          } else {
+            body = `Joined ${channelId}: ${info.agents.join(', ')}`
+          }
+
+          const posted = this.postChannelMessage({
+            senderId: posterId,
+            channelId,
+            body,
+            systemEvent: {
+              type: 'member_joined',
+              channel_id: channelId,
+              joined_agents: info.agents,
+              workspace: info.workspace,
+            },
+            now,
+          })
+          announcements.push(posted.message.id)
+        }
+      }
+
+      return { created, joined, announcements }
+    })
+
+    return tx()
   }
 
   // ===========================================================================
@@ -795,6 +1056,7 @@ export class TurnBusDB {
     waitId: string | null
     matchedWaitId: string | null
     matchedFanoutId: string | null
+    parentFanoutId: string | null
   } {
     const now = params.now ?? Date.now()
     const senderId = normalizeHandle(params.senderId)
@@ -826,14 +1088,19 @@ export class TurnBusDB {
             waitId: existingWait?.id ?? null,
             matchedWaitId: null,
             matchedFanoutId: null,
+            parentFanoutId: null,
           }
         }
       }
 
       const resolvedReplyTo = params.replyToId ?? null
+      let parentFanoutId: string | null = null
       if (resolvedReplyTo) {
-        const parent = this.db.query('SELECT id FROM messages WHERE id = ?').get(resolvedReplyTo)
+        const parent = this.db
+          .query('SELECT id, fanout_id FROM messages WHERE id = ?')
+          .get(resolvedReplyTo) as { id: string; fanout_id: string | null } | null
         if (!parent) throw new Error(`Unknown reply_to_id: ${params.replyToId}`)
+        parentFanoutId = parent.fanout_id ?? null
       }
 
       const messageId = randomUUID()
@@ -901,7 +1168,7 @@ export class TurnBusDB {
           SET status = 'acked',
               acked_at = COALESCE(acked_at, ?),
               ack_source = COALESCE(ack_source, 'correlated_reply')
-          WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushed', 'unknown')
+          WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
         `).run(now, resolvedReplyTo, senderId)
       }
 
@@ -926,6 +1193,7 @@ export class TurnBusDB {
         waitId,
         matchedWaitId,
         matchedFanoutId,
+        parentFanoutId,
       }
     })
 
@@ -1109,7 +1377,7 @@ export class TurnBusDB {
                   active_claim_token = NULL,
                   acked_at = COALESCE(acked_at, ?),
                   ack_source = COALESCE(ack_source, 'fanout_collect')
-              WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushing', 'pushed', 'unknown')
+              WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushing', 'pushed', 'failed', 'unknown')
             `).run(now, replyRow.id, fanout.sender_id)
             this.db.query(`
               UPDATE reply_waits SET status = 'completed'
@@ -1320,6 +1588,8 @@ export class TurnBusDB {
     nativeReceipt?: Record<string, unknown> | null
     error?: string | null
     retryDelayMs?: number | null
+    holdInInbox?: boolean
+    disableWake?: boolean
     now?: number
   }): DeliveryRecord | null {
     const now = params.now ?? Date.now()
@@ -1361,6 +1631,20 @@ export class TurnBusDB {
               last_error = ?
           WHERE id = ? AND active_claim_token = ?
         `).run(params.error ?? 'Ambiguous transport outcome after request sent', params.deliveryId, params.claimToken)
+      } else if (params.holdInInbox) {
+        const revertedCount = Math.max(0, d.attempt_count - 1)
+        const nextWake = params.disableWake ? 0 : d.wake_required
+        const retryAt = params.disableWake ? null : now + (params.retryDelayMs ?? 15_000)
+        this.db.query(`
+          UPDATE deliveries
+          SET status = 'queued',
+              wake_required = ?,
+              attempt_count = ?,
+              active_claim_token = NULL,
+              next_retry_at = ?,
+              last_error = ?
+          WHERE id = ? AND active_claim_token = ?
+        `).run(nextWake, revertedCount, retryAt, params.error ?? null, params.deliveryId, params.claimToken)
       } else {
         const exhausted = d.attempt_count >= MAX_PUSH_ATTEMPTS && (params.retryDelayMs ?? 5000) > 0
         const nextStatus: DeliveryStatus = exhausted ? 'failed' : 'queued'
@@ -1398,7 +1682,10 @@ export class TurnBusDB {
     const limit = Math.min(Math.max(params.limit ?? 25, 1), 100)
 
     const tx = this.db.transaction(() => {
-      const statuses = params.includeUnknown !== false ? `('queued', 'pushed', 'unknown')` : `('queued', 'pushed')`
+      const statuses =
+        params.includeUnknown !== false
+          ? `('queued', 'pushed', 'failed', 'unknown')`
+          : `('queued', 'pushed', 'failed')`
       let sql = `
         SELECT d.id as d_id
         FROM deliveries d
@@ -1428,7 +1715,7 @@ export class TurnBusDB {
             SET status = 'acked',
                 acked_at = COALESCE(acked_at, ?),
                 ack_source = COALESCE(ack_source, ?)
-            WHERE id = ? AND status IN ('queued', 'pushed', 'unknown')
+            WHERE id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
           `).run(now, params.ackSource ?? 'inbox_read', d_id)
         }
         const deliv = this.db.query('SELECT * FROM deliveries WHERE id = ?').get(d_id) as DeliveryRecord
@@ -1451,7 +1738,7 @@ export class TurnBusDB {
           SET status = 'acked',
               acked_at = COALESCE(acked_at, ?),
               ack_source = COALESCE(ack_source, ?)
-          WHERE recipient_id = ? AND message_id = ? AND status IN ('queued', 'pushed', 'unknown')
+          WHERE recipient_id = ? AND message_id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
         `).run(now, ackSource, rec, mId)
         count += res.changes
       }
@@ -1471,6 +1758,7 @@ export class TurnBusDB {
     replyToId?: string | null
     clientMessageId?: string | null
     allowMentionAll?: boolean
+    systemEvent?: { type: string; [key: string]: unknown } | null
     now?: number
   }): {
     message: MessageRecord
@@ -1519,16 +1807,28 @@ export class TurnBusDB {
         }
       }
 
+      const isSystemEvent = Boolean(params.systemEvent)
       const validMentionsSet = new Set(Array.from(memberMap.keys()).filter(id => id !== 'user'))
-      const parsed = parseChannelMentions(params.body, validMentionsSet)
-      if (parsed.mentionAll && !params.allowMentionAll && senderId !== 'user') {
-        throw new Error(`Channel broadcast (@all / @channel) requires operator permission`)
-      }
+      let finalMentions: string[] = []
+      let mentionAll = false
 
-      const finalMentions = parsed.mentionAll
-        ? Array.from(validMentionsSet).filter(id => id !== senderId).sort()
-        : parsed.mentions.filter(id => id !== senderId)
+      if (!isSystemEvent) {
+        const parsed = parseChannelMentions(params.body, validMentionsSet)
+        if (parsed.mentionAll && !params.allowMentionAll && senderId !== 'user') {
+          throw new Error(`Channel broadcast (@all / @channel) requires operator permission`)
+        }
+        mentionAll = parsed.mentionAll
+        finalMentions = parsed.mentionAll
+          ? Array.from(validMentionsSet).filter(id => id !== senderId).sort()
+          : parsed.mentions.filter(id => id !== senderId)
+      }
       const mentionedSet = new Set(finalMentions)
+
+      const metadataPayload: Record<string, unknown> = {
+        mentions: finalMentions,
+        mentionAll,
+        ...(params.systemEvent ? { system_event: params.systemEvent } : {}),
+      }
 
       const messageId = randomUUID()
       this.db.query(`
@@ -1544,22 +1844,30 @@ export class TurnBusDB {
         channelId,
         params.body,
         params.replyToId ?? null,
-        JSON.stringify({ mentions: finalMentions, mentionAll: parsed.mentionAll }),
+        JSON.stringify(metadataPayload),
         now
       )
 
       const deliveries: DeliveryRecord[] = []
       for (const [memberId, wakeMode] of memberMap.entries()) {
         if (memberId === senderId) continue
-        const shouldWake =
-          memberId !== 'user' &&
-          (wakeMode === 'always' || (wakeMode === 'mention' && mentionedSet.has(memberId)))
+        if (isSystemEvent) {
+          this.db.query(`
+            INSERT INTO deliveries (
+              message_id, recipient_id, wake_required, status, next_retry_at, acked_at, ack_source
+            ) VALUES (?, ?, 0, 'acked', NULL, ?, 'system')
+          `).run(messageId, memberId, now)
+        } else {
+          const shouldWake =
+            memberId !== 'user' &&
+            (wakeMode === 'always' || (wakeMode === 'mention' && mentionedSet.has(memberId)))
 
-        this.db.query(`
-          INSERT INTO deliveries (
-            message_id, recipient_id, wake_required, status, next_retry_at
-          ) VALUES (?, ?, ?, 'queued', ?)
-        `).run(messageId, memberId, shouldWake ? 1 : 0, shouldWake ? now : null)
+          this.db.query(`
+            INSERT INTO deliveries (
+              message_id, recipient_id, wake_required, status, next_retry_at
+            ) VALUES (?, ?, ?, 'queued', ?)
+          `).run(messageId, memberId, shouldWake ? 1 : 0, shouldWake ? now : null)
+        }
 
         const deliv = this.db.query('SELECT * FROM deliveries WHERE message_id = ? AND recipient_id = ?').get(messageId, memberId) as DeliveryRecord
         deliveries.push(deliv)
@@ -1625,7 +1933,7 @@ export class TurnBusDB {
             SET status = 'acked',
                 acked_at = COALESCE(acked_at, ?),
                 ack_source = COALESCE(ack_source, 'channel_read')
-            WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushed', 'unknown')
+            WHERE message_id = ? AND recipient_id = ? AND status IN ('queued', 'pushed', 'failed', 'unknown')
           `).run(now, msg.id, callerId)
         }
       }
@@ -1641,22 +1949,54 @@ export class TurnBusDB {
     messageId: string
     newBody: string
     now?: number
-  }): { messageId: string; revisionId: number } {
+  }): { messageId: string; revisionId: number; body: string } {
     const editorId = normalizeHandle(params.editorId)
     const now = params.now ?? Date.now()
     this.validateMessageBody(params.newBody)
     const tx = this.db.transaction(() => {
       const msg = this.db.query('SELECT * FROM messages WHERE id = ?').get(params.messageId) as MessageRecord | null
       if (!msg) throw new Error(`Unknown message_id: ${params.messageId}`)
+      let parsedMeta: Record<string, unknown> = {}
+      try {
+        parsedMeta = msg.metadata ? JSON.parse(msg.metadata) : {}
+      } catch {}
+      if (parsedMeta.system_event) {
+        throw new Error('System event messages cannot be edited')
+      }
       if (msg.sender_id !== editorId && editorId !== 'user') {
         throw new Error(`Only the original sender ('${msg.sender_id}') may append a revision`)
       }
+
+      const existingRevCount = (
+        this.db.query('SELECT COUNT(*) as c FROM message_revisions WHERE message_id = ?').get(msg.id) as { c: number }
+      ).c
+      if (existingRevCount === 0) {
+        this.db.query(`
+          INSERT INTO message_revisions (message_id, editor_id, body, created_at)
+          VALUES (?, ?, ?, ?)
+        `).run(msg.id, msg.sender_id, msg.body, msg.created_at)
+      }
+
       const res = this.db.query(`
         INSERT INTO message_revisions (message_id, editor_id, body, created_at)
         VALUES (?, ?, ?, ?)
       `).run(msg.id, editorId, params.newBody, now)
-      return { messageId: msg.id, revisionId: Number(res.lastInsertRowid) }
+
+      parsedMeta.edited_at = now
+      parsedMeta.revision_count = existingRevCount === 0 ? 1 : existingRevCount
+
+      this.db.query(`
+        UPDATE messages SET body = ?, metadata = ? WHERE id = ?
+      `).run(params.newBody, JSON.stringify(parsedMeta), msg.id)
+
+      return { messageId: msg.id, revisionId: Number(res.lastInsertRowid), body: params.newBody }
     })
     return tx()
+  }
+
+  listMessageRevisions(messageId: string): Array<{ id: number; editor_id: string; body: string; created_at: number }> {
+    return this.db
+      .query(`SELECT id, editor_id, body, created_at FROM message_revisions WHERE message_id = ? ORDER BY id ASC`)
+      .all(messageId) as Array<{ id: number; editor_id: string; body: string; created_at: number }>
   }
 }

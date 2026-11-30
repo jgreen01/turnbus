@@ -1,8 +1,19 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
-import { normalizeHandle, ToolType, TurnBusDB } from './db.ts'
+import { basename, join } from 'node:path'
+import {
+  canonicalizePath,
+  canonicalizeWorkspace,
+  isBroadRootWorkspace,
+  isSameOrSubpath,
+  normalizeHandle,
+  ToolType,
+  TurnBusDB,
+  workspaceChannelSlug,
+} from './db.ts'
+
+export { canonicalizePath, canonicalizeWorkspace, isBroadRootWorkspace, isSameOrSubpath, workspaceChannelSlug }
 
 export interface DiscoveredClaudeSession {
   pid: number
@@ -20,28 +31,6 @@ export interface PrivateAgyCredentials {
   csrfToken: string
   agentApiExe?: string
   updatedAt: number
-}
-
-export function canonicalizePath(inputPath: string | null | undefined): string | null {
-  if (!inputPath) return null
-  const trimmed = inputPath.trim()
-  if (!trimmed) return null
-  try {
-    if (existsSync(trimmed)) {
-      return realpathSync(trimmed)
-    }
-  } catch {}
-  const resolved = resolve(trimmed)
-  return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved
-}
-
-export function isSameOrSubpath(childPath: string, parentWorkspace: string): { match: boolean; exact: boolean } {
-  const canonChild = canonicalizePath(childPath)
-  const canonParent = canonicalizePath(parentWorkspace)
-  if (!canonChild || !canonParent) return { match: false, exact: false }
-  if (canonChild === canonParent) return { match: true, exact: true }
-  if (canonChild.startsWith(canonParent + '/')) return { match: true, exact: false }
-  return { match: false, exact: false }
 }
 
 export function readProcStat(pid: number, procRoot = '/proc'): { ppid: number; starttime: string } | null {
@@ -217,10 +206,11 @@ export class RosterManager {
     displayName?: string | null
     nativeSessionId?: string | null
     setWorkspaceDefault?: boolean
+    autoCreate?: boolean
   }): {
     agentId: string
     displayName: string
-    matchedBy: 'explicit' | 'session' | 'workspace_rule' | 'auto'
+    matchedBy: 'explicit' | 'session' | 'workspace_rule' | 'auto' | 'unmatched'
   } {
     const canonCwd = canonicalizePath(params.workspaceCwd)
 
@@ -297,6 +287,14 @@ export class RosterManager {
           workspace: canonCwd,
         })
         return { agentId: agent.id, displayName: agent.display_name, matchedBy: 'workspace_rule' }
+      }
+    }
+
+    if (params.autoCreate === false) {
+      return {
+        agentId: '',
+        displayName: '',
+        matchedBy: 'unmatched',
       }
     }
 

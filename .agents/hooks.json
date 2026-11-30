@@ -1,0 +1,18 @@
+{
+  "turnbus-register": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ../scripts/agy-hook.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ../scripts/agy-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

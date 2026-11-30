@@ -5,11 +5,23 @@ import { join } from 'node:path'
 import WebSocket from 'ws'
 import { startTurnBusDaemon } from '../src/daemon.ts'
 
+const noopCodexRpc = async (method: string) => {
+  if (method === 'thread/loaded/list') {
+    return { requestSent: true, result: { data: [], nextCursor: null } }
+  }
+  return { requestSent: false, result: {} }
+}
+
 describe('daemon HTTP & WebSocket security hardening', () => {
   test('GET / and GET /?token=<uiToken> never embed or leak ui.token in HTML', async () => {
     const tmpStateDir = join(tmpdir(), `turnbus-ui-sec-${Date.now()}`)
     mkdirSync(tmpStateDir, { recursive: true })
-    const daemon = startTurnBusDaemon({ port: 0, stateDir: tmpStateDir, reconcileIntervalMs: 0 })
+    const daemon = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
     const baseUrl = `http://127.0.0.1:${daemon.port}`
     const hostHeader = `127.0.0.1:${daemon.port}`
 
@@ -35,7 +47,12 @@ describe('daemon HTTP & WebSocket security hardening', () => {
     mkdirSync(tmpStateDir, { recursive: true })
 
     // 1. Start daemon #1 and register 'alice' + 'bob'
-    const daemon1 = startTurnBusDaemon({ port: 0, stateDir: tmpStateDir, reconcileIntervalMs: 0 })
+    const daemon1 = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
     const base1 = `http://127.0.0.1:${daemon1.port}`
     const headers1 = {
       Host: `127.0.0.1:${daemon1.port}`,
@@ -70,7 +87,12 @@ describe('daemon HTTP & WebSocket security hardening', () => {
     await daemon1.stop()
 
     // 2. Start daemon #2 on the exact same stateDir
-    const daemon2 = startTurnBusDaemon({ port: 0, stateDir: tmpStateDir, reconcileIntervalMs: 0 })
+    const daemon2 = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
     const base2 = `http://127.0.0.1:${daemon2.port}`
     const headers2 = {
       Host: `127.0.0.1:${daemon2.port}`,
@@ -156,7 +178,12 @@ describe('daemon HTTP & WebSocket security hardening', () => {
   test('aborts chunked streaming request body exceeding 512 KiB without Content-Length with HTTP 413', async () => {
     const tmpStateDir = join(tmpdir(), `turnbus-stream-cap-${Date.now()}`)
     mkdirSync(tmpStateDir, { recursive: true })
-    const daemon = startTurnBusDaemon({ port: 0, stateDir: tmpStateDir, reconcileIntervalMs: 0 })
+    const daemon = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
     const baseUrl = `http://127.0.0.1:${daemon.port}`
 
     try {
@@ -188,6 +215,134 @@ describe('daemon HTTP & WebSocket security hardening', () => {
         duplex: 'half',
       })
       expect(res.status).toBe(413)
+    } finally {
+      await daemon.stop()
+      rmSync(tmpStateDir, { recursive: true, force: true })
+    }
+  })
+
+  test('withholds sessionToken when issueSessionToken=false and enforces route-level authorization', async () => {
+    const tmpStateDir = join(tmpdir(), `turnbus-route-authz-${Date.now()}`)
+    mkdirSync(tmpStateDir, { recursive: true })
+    const daemon = startTurnBusDaemon({
+      port: 0,
+      stateDir: tmpStateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+    })
+    const baseUrl = `http://127.0.0.1:${daemon.port}`
+    const baseHeaders = {
+      Host: `127.0.0.1:${daemon.port}`,
+      Authorization: `Bearer ${daemon.auth.agentToken}`,
+      'Content-Type': 'application/json',
+    }
+
+    try {
+      const aliceReg = await fetch(`${baseUrl}/api/agents/register`, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ tool: 'agy', explicitAgentId: 'alice', nativeSessionId: 'conv-alice' }),
+      }).then(r => r.json() as Promise<any>)
+      expect(typeof aliceReg.sessionToken).toBe('string')
+
+      // Hook-style registration with issueSessionToken=false must not echo alice's sessionToken
+      const hookReg = await fetch(`${baseUrl}/api/agents/register`, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({
+          tool: 'agy',
+          explicitAgentId: 'alice',
+          nativeSessionId: 'conv-alice',
+          lsAddress: 'localhost:41234',
+          csrfToken: 'secret-csrf-token-value',
+          issueSessionToken: false,
+        }),
+      }).then(r => r.json() as Promise<any>)
+      expect(hookReg.ok).toBe(true)
+      expect(hookReg.sessionToken).toBeNull()
+
+      const bobReg = await fetch(`${baseUrl}/api/agents/register`, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ tool: 'codex', explicitAgentId: 'bob', nativeSessionId: 'thread-bob' }),
+      }).then(r => r.json() as Promise<any>)
+
+      const malloryReg = await fetch(`${baseUrl}/api/agents/register`, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ tool: 'claude', explicitAgentId: 'mallory', nativeSessionId: 'sess-mallory' }),
+      }).then(r => r.json() as Promise<any>)
+
+      const dm = await fetch(`${baseUrl}/api/messages/send`, {
+        method: 'POST',
+        headers: {
+          ...baseHeaders,
+          'x-turnbus-caller': 'alice',
+          'x-turnbus-session-token': aliceReg.sessionToken,
+        },
+        body: JSON.stringify({ to: 'bob', message: 'private DM between alice and bob' }),
+      }).then(r => r.json() as Promise<any>)
+
+      // Non-participant mallory cannot look up alice->bob DM
+      const snoopedLookup = await fetch(
+        `${baseUrl}/api/messages/lookup?id=${encodeURIComponent(dm.message_id)}`,
+        {
+          headers: {
+            ...baseHeaders,
+            'x-turnbus-caller': 'mallory',
+            'x-turnbus-session-token': malloryReg.sessionToken,
+          },
+        }
+      )
+      expect(snoopedLookup.status).toBe(403)
+
+      // Recipient bob CAN look up alice->bob DM
+      const validLookup = await fetch(
+        `${baseUrl}/api/messages/lookup?id=${encodeURIComponent(dm.message_id)}`,
+        {
+          headers: {
+            ...baseHeaders,
+            'x-turnbus-caller': 'bob',
+            'x-turnbus-session-token': bobReg.sessionToken,
+          },
+        }
+      )
+      expect(validLookup.status).toBe(200)
+
+      // Agent cannot archive #general
+      const archiveGeneral = await fetch(`${baseUrl}/api/channels/archive`, {
+        method: 'POST',
+        headers: {
+          ...baseHeaders,
+          'x-turnbus-caller': 'mallory',
+          'x-turnbus-session-token': malloryReg.sessionToken,
+        },
+        body: JSON.stringify({ channel: '#general', archived: true }),
+      })
+      expect(archiveGeneral.status).toBe(403)
+
+      // Non-participant cannot read fanout-status
+      const fanout = await fetch(`${baseUrl}/api/messages/fanout`, {
+        method: 'POST',
+        headers: {
+          ...baseHeaders,
+          'x-turnbus-caller': 'alice',
+          'x-turnbus-session-token': aliceReg.sessionToken,
+        },
+        body: JSON.stringify({ to: ['bob'], message: 'fanout for bob only', wake: false }),
+      }).then(r => r.json() as Promise<any>)
+
+      const snoopedFanout = await fetch(
+        `${baseUrl}/api/messages/fanout-status?id=${encodeURIComponent(fanout.fanout_id)}`,
+        {
+          headers: {
+            ...baseHeaders,
+            'x-turnbus-caller': 'mallory',
+            'x-turnbus-session-token': malloryReg.sessionToken,
+          },
+        }
+      )
+      expect(snoopedFanout.status).toBe(403)
     } finally {
       await daemon.stop()
       rmSync(tmpStateDir, { recursive: true, force: true })

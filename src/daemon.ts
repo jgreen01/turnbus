@@ -14,7 +14,15 @@ import {
   safeTokenEquals,
   validateLoopbackHostAndOrigin,
 } from './auth.ts'
-import { MessageRecord, ToolType, TurnBusDB, WakeMode } from './db.ts'
+import {
+  canonicalizePath,
+  isSameOrSubpath,
+  MessageRecord,
+  normalizeChannelId,
+  ToolType,
+  TurnBusDB,
+  WakeMode,
+} from './db.ts'
 import { ClaudeChannelNotificationPayload } from './adapters/claude.ts'
 import { AgyCommandRunner } from './adapters/agy.ts'
 import { CodexRpcCaller } from './adapters/codex.ts'
@@ -125,10 +133,22 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
   const unauthSockets = new Set<any>()
   const sessionTokens = new Map<string, { agentId: string; sessionId: string | null }>()
   const agentSessionTokens = new Map<string, string>()
+  const syncedAgentWorkspaces = new Map<string, string>()
   const pendingWsPushAcks = new Map<
     string,
     { resolve: (res: { sent: boolean; ackedByAdapter: boolean; error?: string }) => void; timer: Timer; ws: any }
   >()
+
+  // Silent startup backfill for pre-existing workspace agents (no announcement storm on daemon restart)
+  for (const existingAgent of db.listAgents()) {
+    if (existingAgent.tool !== 'user' && existingAgent.workspace) {
+      const canon = canonicalizePath(existingAgent.workspace)
+      if (canon) {
+        db.syncWorkspaceChannels(existingAgent.id, { workspace: canon, announce: false })
+        syncedAgentWorkspaces.set(existingAgent.id, canon)
+      }
+    }
+  }
 
   const getActiveAdapterSocket = (agentId: string, requireChannelCapable = false): any | null => {
     const target = agentId.toLowerCase()
@@ -288,52 +308,70 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     },
   })
 
+  let stopping = false
+  let inFlightReconcile: Promise<void> | null = null
+
   const runReconciliation = async () => {
-    try {
-      db.expireStaleLeases()
-      await dispatcher.reconcileCodexBindings()
-      const claudeSessions = scanAllLiveClaudeSessions()
-      for (const cs of claudeSessions) {
-        const resolved = roster.resolveAgentIdentity({
-          tool: 'claude',
-          workspaceCwd: cs.cwd,
-          nativeSessionId: cs.sessionId,
-        })
-        if (resolved.matchedBy === 'session' || resolved.matchedBy === 'workspace_rule') {
-          db.bindAgentSession({
-            agentId: resolved.agentId,
-            endpointKey: 'claude:local',
+    if (stopping) return
+    if (inFlightReconcile) return inFlightReconcile
+    const p = (async () => {
+      try {
+        if (stopping) return
+        db.expireStaleLeases()
+        await dispatcher.reconcileCodexBindings()
+        if (stopping) return
+        const claudeSessions = scanAllLiveClaudeSessions()
+        for (const cs of claudeSessions) {
+          if (stopping) return
+          const resolved = roster.resolveAgentIdentity({
+            tool: 'claude',
+            workspaceCwd: cs.cwd,
             nativeSessionId: cs.sessionId,
-            workspace: cs.cwd,
-            pid: cs.pid,
-            processStartedAt: cs.procStart,
-            nativeStatus: cs.status,
-            capabilities: {
-              push: cs.channelPushEnabled ? 'channel' : 'none',
-              version: cs.version,
-            },
+            autoCreate: false,
           })
+          if (resolved.matchedBy === 'session' || resolved.matchedBy === 'workspace_rule') {
+            db.bindAgentSession({
+              agentId: resolved.agentId,
+              endpointKey: 'claude:local',
+              nativeSessionId: cs.sessionId,
+              workspace: cs.cwd,
+              pid: cs.pid,
+              processStartedAt: cs.procStart,
+              nativeStatus: cs.status,
+              capabilities: {
+                push: cs.channelPushEnabled ? 'channel' : 'none',
+                version: cs.version,
+              },
+            })
+          }
         }
-      }
-      for (const a of db.listAgents().filter(ag => ag.tool === 'agy')) {
-        const ws = getActiveAdapterSocket(a.id)
-        const agyCreds = roster.getPrivateAgyCredentials(a.id)
-        const curSess = db.getCurrentSession(a.id)
-        const nativeSessionId = agyCreds?.conversationId ?? curSess?.native_session_id ?? null
-        if (nativeSessionId && (ws || agyCreds)) {
-          db.bindAgentSession({
-            agentId: a.id,
-            endpointKey: 'agy:local',
-            nativeSessionId,
-            workspace: curSess?.workspace ?? a.workspace,
-            nativeStatus: 'online',
-            capabilities: { push: agyCreds ? 'agentapi' : 'none' },
-            pushConfig: agyCreds ? { lsAddress: agyCreds.lsAddress } : {},
-          })
+        for (const a of db.listAgents().filter(ag => ag.tool === 'agy')) {
+          if (stopping) return
+          const ws = getActiveAdapterSocket(a.id)
+          const agyCreds = roster.getPrivateAgyCredentials(a.id)
+          const curSess = db.getCurrentSession(a.id)
+          const nativeSessionId = agyCreds?.conversationId ?? curSess?.native_session_id ?? null
+          if (nativeSessionId && (ws || agyCreds)) {
+            db.bindAgentSession({
+              agentId: a.id,
+              endpointKey: 'agy:local',
+              nativeSessionId,
+              workspace: curSess?.workspace ?? a.workspace,
+              nativeStatus: 'online',
+              capabilities: { push: agyCreds ? 'agentapi' : 'none' },
+              pushConfig: agyCreds ? { lsAddress: agyCreds.lsAddress } : {},
+            })
+          }
         }
-      }
-      await dispatcher.dispatchPending()
-    } catch {}
+        if (!stopping) {
+          await dispatcher.dispatchPending()
+        }
+      } catch {}
+    })()
+    inFlightReconcile = p.finally(() => {
+      if (inFlightReconcile === p) inFlightReconcile = null
+    })
+    return inFlightReconcile
   }
 
   const reconcileIntervalMs = options.reconcileIntervalMs ?? 5000
@@ -357,7 +395,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }
 
       const unreadRow = db.db
-        .query(`SELECT COUNT(*) as c FROM deliveries WHERE recipient_id = ? AND status IN ('queued','pushed','unknown')`)
+        .query(
+          `SELECT COUNT(*) as c FROM deliveries WHERE recipient_id = ? AND status IN ('queued','pushed','failed','unknown')`
+        )
         .get(a.id) as { c: number }
 
       let parsedAliases: string[] = []
@@ -590,29 +630,65 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         })
       }
 
-      let mintedSessionToken: string | null = null
+      let returnedSessionToken: string | null = null
       if (bindOk) {
         const prevTok = agentSessionTokens.get(resolved.agentId)
-        if (prevTok && !bindResult?.rebound) {
-          mintedSessionToken = prevTok
-        } else if (
-          providedHeaderTok &&
-          !bindResult?.rebound &&
-          matchesHandleSessionToken(resolved.agentId, providedHeaderTok)
-        ) {
-          mintedSessionToken = providedHeaderTok
+        if (body.issueSessionToken === false) {
+          if (prevTok && !bindResult?.rebound) {
+            db.setSessionTokenHash(resolved.agentId, hashSessionToken(prevTok))
+            sessionTokens.set(prevTok, {
+              agentId: resolved.agentId,
+              sessionId: bindResult?.session?.id ?? db.getCurrentSession(resolved.agentId)?.id ?? null,
+            })
+          }
         } else {
-          if (prevTok) sessionTokens.delete(prevTok)
-          mintedSessionToken = randomBytes(24).toString('hex')
-        }
-        if (body.issueSessionToken !== false) {
+          let mintedSessionToken: string
+          if (prevTok && !bindResult?.rebound) {
+            mintedSessionToken = prevTok
+          } else if (
+            providedHeaderTok &&
+            !bindResult?.rebound &&
+            matchesHandleSessionToken(resolved.agentId, providedHeaderTok)
+          ) {
+            mintedSessionToken = providedHeaderTok
+          } else {
+            if (prevTok) sessionTokens.delete(prevTok)
+            mintedSessionToken = randomBytes(24).toString('hex')
+          }
           agentSessionTokens.set(resolved.agentId, mintedSessionToken)
           db.setSessionTokenHash(resolved.agentId, hashSessionToken(mintedSessionToken))
+          sessionTokens.set(mintedSessionToken, {
+            agentId: resolved.agentId,
+            sessionId: bindResult?.session?.id ?? db.getCurrentSession(resolved.agentId)?.id ?? null,
+          })
+          returnedSessionToken = mintedSessionToken
         }
-        sessionTokens.set(mintedSessionToken, {
-          agentId: resolved.agentId,
-          sessionId: bindResult?.session?.id ?? db.getCurrentSession(resolved.agentId)?.id ?? null,
-        })
+      }
+
+      let workspaceSync: {
+        created: string[]
+        joined: Array<{ channelId: string; agentId: string }>
+        announcements: string[]
+      } = { created: [], joined: [], announcements: [] }
+
+      if (bindOk && body.tool !== 'user') {
+        const agentRow = db.getAgent(resolved.agentId)
+        const effectiveCanonWs = canonicalizePath(body.workspaceCwd ?? agentRow?.workspace)
+        if (effectiveCanonWs) {
+          const prevSyncedWs = syncedAgentWorkspaces.get(resolved.agentId)
+          const needsSync =
+            prevSyncedWs !== effectiveCanonWs ||
+            !currentBoundSess ||
+            Boolean(bindResult?.rebound) ||
+            !db.getWorkspaceChannel(effectiveCanonWs)
+          if (needsSync) {
+            workspaceSync = db.syncWorkspaceChannels(resolved.agentId, {
+              workspace: effectiveCanonWs,
+              announce: true,
+            })
+            syncedAgentWorkspaces.set(resolved.agentId, effectiveCanonWs)
+          }
+        }
       }
 
       notifyUiStateChanged()
@@ -625,7 +701,8 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         matchedBy: resolved.matchedBy,
         conflict: bindResult?.conflict ?? null,
         session: db.getCurrentSession(resolved.agentId) ?? bindResult?.session ?? null,
-        sessionToken: mintedSessionToken,
+        sessionToken: returnedSessionToken,
+        workspaceChannels: workspaceSync,
       })
     },
 
@@ -669,6 +746,11 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         }
         const creds = roster.getPrivateAgyCredentials(targetOld)
         if (creds) roster.setPrivateAgyCredentials(updated.id, creds)
+        const prevWs = syncedAgentWorkspaces.get(targetOld)
+        if (prevWs !== undefined) {
+          syncedAgentWorkspaces.delete(targetOld)
+          syncedAgentWorkspaces.set(updated.id, prevWs)
+        }
       }
       notifyUiStateChanged()
       return Response.json({ ok: true, agent: updated })
@@ -718,13 +800,17 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         waitSeconds,
       })
 
+      const notifyFanoutId = sent.matchedFanoutId ?? sent.parentFanoutId
       if (sent.matchedWaitId) {
         events.emit(`wait:${sent.matchedWaitId}`)
-        if (sent.matchedFanoutId) {
-          events.emit(`fanout:${sent.matchedFanoutId}`)
+        if (notifyFanoutId) {
+          events.emit(`fanout:${notifyFanoutId}`)
         }
       } else {
         events.emit(`inbox:${recipientId}`)
+        if (notifyFanoutId) {
+          events.emit(`fanout:${notifyFanoutId}`)
+        }
         void dispatcher.dispatchPending(recipientId)
       }
 
@@ -930,12 +1016,30 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       return Response.json({ ok: true, acked_count: count })
     },
 
-    'GET /api/messages/lookup': (_req, url) => {
+    'GET /api/messages/lookup': (req, url, authRes) => {
       const rawId = url.searchParams.get('id')
       if (!rawId) return Response.json({ error: 'Missing id' }, { status: 400 })
+      const callerCheck = resolveCallerIdentity(req, url.searchParams.get('caller_id') ?? undefined, authRes.role)
+      if (!callerCheck.ok) {
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+      }
       const msg = db.db.query('SELECT * FROM messages WHERE id = ?').get(rawId) as MessageRecord | null
       if (!msg) return Response.json({ error: `Unknown message_id: ${rawId}` }, { status: 404 })
-      return Response.json({ ok: true, message: msg })
+      if (authRes.role !== 'ui' && callerCheck.callerId !== 'user') {
+        const callerId = callerCheck.callerId
+        const isParticipant = msg.sender_id === callerId || msg.recipient_id === callerId
+        const isChannelMember = msg.channel_id
+          ? Boolean(
+              db.db
+                .query('SELECT 1 FROM channel_members WHERE channel_id = ? AND agent_id = ?')
+                .get(msg.channel_id, callerId)
+            )
+          : false
+        if (!isParticipant && !isChannelMember) {
+          return Response.json({ error: 'Access denied for message lookup' }, { status: 403 })
+        }
+      }
+      return Response.json({ ok: true, message: msg, revisions: db.listMessageRevisions(msg.id) })
     },
 
     'POST /api/messages/edit': async (req, _url, authRes) => {
@@ -1030,9 +1134,35 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       if (!callerCheck.ok) {
         return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
       }
-      db.archiveChannel(body.channel, body.archived !== false)
+      const chanId = normalizeChannelId(body.channel)
+      if (chanId === '#general' && authRes.role !== 'ui') {
+        return Response.json({ error: "Default channel '#general' may only be archived by Operator (UI)" }, { status: 403 })
+      }
+      if (authRes.role !== 'ui' && callerCheck.callerId !== 'user') {
+        const member = db.db
+          .query('SELECT 1 FROM channel_members WHERE channel_id = ? AND agent_id = ?')
+          .get(chanId, callerCheck.callerId)
+        if (!member) {
+          return Response.json({ error: `Access denied: '${callerCheck.callerId}' is not a member of '${chanId}'` }, { status: 403 })
+        }
+      }
+      const shouldArchive = body.archived !== false
+      db.archiveChannel(chanId, shouldArchive)
+      if (!shouldArchive) {
+        const unarchived = db.getChannel(chanId)
+        if (unarchived?.workspace) {
+          const matching = db
+            .listAgents()
+            .filter(a => a.tool !== 'user' && a.workspace && isSameOrSubpath(a.workspace, unarchived.workspace!).match)
+          const trigger =
+            matching.find(a => isSameOrSubpath(a.workspace!, unarchived.workspace!).exact) ?? matching[0]
+          if (trigger) {
+            db.syncWorkspaceChannels(trigger.id, { workspace: unarchived.workspace, announce: true })
+          }
+        }
+      }
       notifyUiStateChanged()
-      return Response.json({ ok: true, channel: body.channel, archived: body.archived !== false })
+      return Response.json({ ok: true, channel: chanId, archived: shouldArchive })
     },
 
     'POST /api/channels/post': async (req, _url, authRes) => {
@@ -1136,6 +1266,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ paused?: boolean }>(req)
       dispatcher.paused = Boolean(body.paused)
       notifyUiStateChanged()
+      if (!dispatcher.paused) {
+        void dispatcher.dispatchPending()
+      }
       return Response.json({ ok: true, paused: dispatcher.paused })
     },
   }
@@ -1144,8 +1277,22 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     const body = req.method === 'POST' ? await readJsonBody<any>(req) : {}
     const fanoutId = String(url.searchParams.get('id') || body.fanout_id || '')
     if (!fanoutId) return Response.json({ error: 'Missing fanout_id' }, { status: 400 })
-    const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
-    const callerId = callerCheck.ok ? callerCheck.callerId : undefined
+    const callerCheck = resolveCallerIdentity(
+      req,
+      body.caller_id ?? url.searchParams.get('caller_id') ?? undefined,
+      authRes.role
+    )
+    if (!callerCheck.ok) {
+      return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+    }
+    const callerId = callerCheck.callerId
+    const initialSnap = db.getFanoutStatus({ fanoutId, callerId, autoAck: false })
+    if (authRes.role !== 'ui' && callerId !== 'user') {
+      const isRecipient = initialSnap.deliveries.some(d => d.recipient_id === callerId)
+      if (initialSnap.from !== callerId && !isRecipient) {
+        return Response.json({ error: 'Access denied for fanout status' }, { status: 403 })
+      }
+    }
     const waitSec = Math.max(0, Math.min(Number(body.wait_seconds ?? 0), 110))
     const autoAck = body.auto_ack !== false
 
@@ -1366,9 +1513,21 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     dispatcher,
     auth,
     async stop() {
+      stopping = true
       if (reconcileTimer) clearInterval(reconcileTimer)
-      for (const [, p] of pendingWsPushAcks) clearTimeout(p.timer)
+      for (const ws of unauthSockets) {
+        if (ws.data?.authTimer) clearTimeout(ws.data.authTimer)
+      }
+      unauthSockets.clear()
+      for (const [, p] of pendingWsPushAcks) {
+        clearTimeout(p.timer)
+        p.resolve({ sent: false, ackedByAdapter: false, error: 'Daemon shutting down' })
+      }
       pendingWsPushAcks.clear()
+      if (inFlightReconcile) {
+        await inFlightReconcile.catch(() => {})
+      }
+      await dispatcher.shutdown()
       server.stop(true)
       db.close()
     },
