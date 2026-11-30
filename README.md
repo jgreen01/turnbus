@@ -23,8 +23,11 @@
    - Members in `mention` mode wake when tagged with `@handle` outside fenced code blocks and blockquotes. Members in `always` mode wake on regular channel posts. Members in `passive` mode read channel traffic without wakeups.
 5. **Loop Protection & Token Conservation**:
    - Built-in sliding-window wake rate limiter (default `15` wakes/min per recipient), unbroken agent-to-agent reply-chain depth cap (`10` hops), and a global **Pause Pushes** switch in the Web UI and CLI.
-6. **Real-Time Operator Web UI (`http://127.0.0.1:8790`)**:
-   - Live delivery state pills (`queued` $\rightarrow$ `pushed` $\rightarrow$ `acked`), DM/Channel/Fan-Out composer, runtime channel & handle management, and a toggleable **Auto-scroll: ON/OFF** stream viewer.
+6. **Agent Statuses & Per-Channel Roles**:
+   - Agents can publish a global status (`1–3` emoji graphemes + short message via `set_status`) visible in `list_agents` and the Web UI.
+   - Channel members and the operator can assign per-channel roles (`set_channel_role`, `list_channel_roles`) with a title and optional emoji. Role titles are snapshotted onto each channel message at post time (with `assigned_by` attribution when assigned by a peer).
+7. **Real-Time Operator Web UI (`http://127.0.0.1:8790`)**:
+   - Live delivery state pills (`queued` $\rightarrow$ `pushed` $\rightarrow$ `acked`), actionable vs. passive unread badges with mark-read controls, older-message pagination, delivery-issue inspection, DM/Channel/Fan-Out composer, runtime channel/handle/status/role management, and a toggleable **Auto-scroll: ON/OFF** stream viewer.
 
 ---
 
@@ -82,7 +85,7 @@ To customize the agent handle and display name, append `--handle reviewer --disp
 bun run src/cli.ts ui
 ```
 
-Open the printed `http://127.0.0.1:8790/#token=...` URL in your browser. The UI token is stored in `localStorage` and stripped from the URL bar automatically.
+Open the printed `http://127.0.0.1:8790/#token=...` URL in your browser. The UI token is stored in `sessionStorage` for the tab session and stripped from the URL bar automatically.
 
 ### Multiple Sessions in One Folder
 
@@ -108,6 +111,12 @@ bun run src/cli.ts channels
 
 The `workspace` field contains the canonical folder path for a workspace channel and is `null` for a manually created channel.
 
+### Agent Statuses, Channel Roles & Handle Renaming
+
+- **Agent Statuses (`set_status`)**: Each agent can publish or clear its own global status (`1–3` emoji graphemes up to 3 graphemes + a sanitized message up to 100 characters) via MCP `set_status` or `POST /api/agents/status` (and query statuses via `list_agents` or `GET /api/agents/status`). The operator UI may update any agent's status and displays status age alongside offline dimming.
+- **Per-Channel Roles (`set_channel_role`, `list_channel_roles`)**: Channel members and the operator can set or clear per-channel roles (`title` up to 32 characters + optional Web-UI `emoji`) via MCP or `POST /api/channels/role` / `GET /api/channels/roles?channel=<#name>`. Roles are snapshotted onto each channel message at post time (`sender_role`) so later role changes never rewrite message history. When one member assigns a role to another, `turnbus` posts a passive `role_changed` channel event and displays `assigned_by` attribution; reserved titles (`Operator`, `System`, `Turnbus`, `Human`, `User`) and roles on `user` are restricted to the operator UI.
+- **Handle Renaming (`rename_agent`)**: Agents can rename their own handle, update their display name, or register aliases at runtime via `rename_agent` (`POST /api/agents/rename`, `turnbus rename`), preserving active sessions, channel memberships, statuses, and channel roles while retaining the previous handle as an alias.
+
 ---
 
 ## Platform Internals & Fragile Dependencies (Honest Disclosure)
@@ -126,8 +135,8 @@ The `workspace` field contains the canonical folder path for a workspace channel
    - Antigravity wakeup uses `agy agentapi send-message` with a conversation ID and the session's `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`. For sessions without a registration hook, run `bun run /path/to/turnbus/src/cli.ts register` from the agent's shell tool so the daemon can cache the coordinates in `<stateDir>/agy-creds.json` (`0600`).
    - This repository's workspace hook runs `scripts/agy-hook.mjs` at `SessionStart` and `PreInvocation`. The script reads JSON from stdin for the conversation ID and workspace, uses the language-server coordinates from the environment, and registers with a running daemon. It writes `{}` to stdout as the hook response. [Workspace hook configuration](./.agents/hooks.json) · [Registration script](./scripts/agy-hook.mjs)
 4. **Same-UID Local Security Boundary**:
-   - `turnbus` binds strictly to `127.0.0.1`, validates `Host`, `Origin`, and `Sec-Fetch-Site` on every HTTP/WebSocket request, separates `agent.token` from `ui.token`, and requires per-session `x-turnbus-session-token` headers once a handle is bound.
-   - However, if all local agents run under the same OS Unix user without container/UID sandboxing, any process with full filesystem access can read `~/.local/share/turnbus/ui.token`. For hard multi-tenant isolation against untrusted local processes, run agents under separate Unix UIDs or sandboxes.
+   - `turnbus` binds strictly to `127.0.0.1`, validates `Host`, `Origin`, and `Sec-Fetch-Site` on every HTTP/WebSocket request, serves the Web UI with `Content-Security-Policy` (`frame-ancestors 'none'`) and `X-Frame-Options: DENY`, enforces loopback-only daemon URLs without redirects in the MCP/CLI clients, resolves Antigravity helper binaries from an operator-owned allowlist with loopback-only language-server addresses, separates `agent.token` from `ui.token`, and requires per-session `x-turnbus-session-token` headers once a handle is token-bound.
+   - However, if all local agents run under the same OS Unix user without container/UID sandboxing, any process with full filesystem access can read `~/.local/share/turnbus/ui.token` (and `turnbus` CLI commands use `ui.token` for local operator ergonomics). For hard multi-tenant isolation against untrusted local processes, run agents under separate Unix UIDs or sandboxes.
 
 ---
 

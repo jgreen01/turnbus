@@ -1,4 +1,7 @@
 import { AttemptOutcome, MessageRecord } from '../db.ts'
+import type { MessageRole } from '../profile.ts'
+
+export type PushMessage = MessageRecord & { sender_role?: MessageRole | null }
 
 export interface ClaudeChannelNotificationPayload {
   content: string
@@ -12,6 +15,8 @@ export interface ClaudeChannelNotificationPayload {
     channel_id?: string
     fanout_id?: string
     reply_to_id?: string
+    role_title?: string
+    role_assigned_by?: string
     ts: string
   }
 }
@@ -29,11 +34,12 @@ export type ClaudeAdapterSender = (
 ) => Promise<{ sent: boolean; ackedByAdapter: boolean; error?: string }>
 
 export function sanitizeEnvelopeBody(body: string): string {
-  return body.replace(/^(\s*)(\[turnbus\b|---+\s*$)/gim, '$1  $2')
+  // Quote every body line so the transport header and reply hint remain identifiable.
+  return body.split(/\r\n|[\r\n\u0085\u2028\u2029]/u).map(line => '> ' + line).join('\n')
 }
 
 export function formatPeerEnvelopeText(params: {
-  message: MessageRecord
+  message: PushMessage
   recipientId: string
   maxBodyChars?: number
   claudePeerWarning?: boolean
@@ -46,6 +52,8 @@ export function formatPeerEnvelopeText(params: {
       ? `Fan-out -> ${recipientId}`
       : `DM -> ${recipientId}`
 
+  const role = message.channel_id ? message.sender_role : null
+  const roleTag = role ? ` [${role.title}${role.assigned_by !== message.sender_id ? `, assigned by ${role.assigned_by}` : ''}]` : ''
   const header = isHumanUser
     ? `[turnbus ${targetLabel} from Operator (user) | msg #${message.id}]`
     : claudePeerWarning
@@ -61,10 +69,10 @@ export function formatPeerEnvelopeText(params: {
       ? message.body.slice(0, maxBodyChars) + '\n...[truncated; call check_messages() for full body]'
       : message.body
   const safeBody = sanitizeEnvelopeBody(rawBody)
-  return `${header}\n${safeBody}\n---\nTo reply: ${replyHint}`
+  return `${header}${roleTag}\n${safeBody}\n---\nTo reply: ${replyHint}`
 }
 
-export function formatClaudeChannelNotification(message: MessageRecord, recipientId: string): ClaudeChannelNotificationPayload {
+export function formatClaudeChannelNotification(message: PushMessage, recipientId: string): ClaudeChannelNotificationPayload {
   const isHumanUser = message.sender_id === 'user'
   const carrierSender: 'codex' | 'user' = isHumanUser ? 'user' : 'codex'
   const targetType: 'dm' | 'channel' | 'fanout' = message.channel_id
@@ -91,6 +99,10 @@ export function formatClaudeChannelNotification(message: MessageRecord, recipien
       ...(message.channel_id ? { channel_id: message.channel_id } : {}),
       ...(message.fanout_id ? { fanout_id: message.fanout_id } : {}),
       ...(message.reply_to_id ? { reply_to_id: message.reply_to_id } : {}),
+      ...(message.channel_id && message.sender_role ? {
+        role_title: message.sender_role.title,
+        role_assigned_by: message.sender_role.assigned_by,
+      } : {}),
       ts: new Date(message.created_at).toISOString(),
     },
   }
@@ -98,7 +110,7 @@ export function formatClaudeChannelNotification(message: MessageRecord, recipien
 
 export async function deliverToClaudeChannel(params: {
   recipientId: string
-  message: MessageRecord
+  message: PushMessage
   sendViaAdapterWs: ClaudeAdapterSender
 }): Promise<ClaudeDispatchResult> {
   const payload = formatClaudeChannelNotification(params.message, params.recipientId)

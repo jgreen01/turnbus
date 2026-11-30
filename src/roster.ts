@@ -283,6 +283,8 @@ export class RosterManager {
     processStartedAt?: string | null
     setWorkspaceDefault?: boolean
     autoCreate?: boolean
+    /** Compute the handle without writing anything (used to authorize a registration before it mutates state). */
+    dryRun?: boolean
     now?: number
   }): {
     agentId: string
@@ -290,6 +292,11 @@ export class RosterManager {
     matchedBy: 'explicit' | 'session' | 'workspace_rule' | 'auto' | 'unmatched'
   } {
     const now = params.now ?? Date.now()
+    const upsert = (args: { id: string; displayName?: string; tool: ToolType; workspace: string | null }) => {
+      if (!params.dryRun) return this.db.upsertAgent(args)
+      const existing = this.db.getAgent(args.id)
+      return { id: args.id, display_name: args.displayName || existing?.display_name || args.id }
+    }
     const canonCwd = canonicalizePath(params.workspaceCwd)
     const verifiedPid =
       params.pid && params.processStartedAt && this.isProcessAlive(params.pid, params.processStartedAt)
@@ -307,13 +314,13 @@ export class RosterManager {
           `Agent handle '${explicit}' is registered for tool '${existing.tool}', cannot bind as '${params.tool}'`
         )
       }
-      const saved = this.db.upsertAgent({
+      const saved = upsert({
         id: explicit,
         displayName: params.displayName ?? undefined,
         tool: params.tool,
         workspace: canonCwd,
       })
-      if (params.setWorkspaceDefault && canonCwd && params.tool !== 'user') {
+      if (params.setWorkspaceDefault && canonCwd && params.tool !== 'user' && !params.dryRun) {
         this.db.setWorkspaceRule(canonCwd, params.tool, saved.id)
       }
       return {
@@ -331,7 +338,7 @@ export class RosterManager {
         const existing = this.db.getAgent(boundRow.agent_id)
         if (existing && existing.tool === params.tool) {
           if (params.displayName) {
-            const upd = this.db.upsertAgent({
+            const upd = upsert({
               id: existing.id,
               displayName: params.displayName,
               tool: params.tool,
@@ -363,7 +370,7 @@ export class RosterManager {
         const existing = this.db.getAgent(pidSess.agent_id)
         if (existing && existing.tool === params.tool) {
           if (params.displayName) {
-            const upd = this.db.upsertAgent({
+            const upd = upsert({
               id: existing.id,
               displayName: params.displayName,
               tool: params.tool,
@@ -421,7 +428,7 @@ export class RosterManager {
         const activeRuleSess = existingRuleAgent ? this.db.getCurrentSession(matchedRuleHandle, now) : null
         const toolMismatch = Boolean(existingRuleAgent && existingRuleAgent.tool !== params.tool)
         if (!toolMismatch && !hasActiveSessionConflict(activeRuleSess)) {
-          const agent = this.db.upsertAgent({
+          const agent = upsert({
             id: matchedRuleHandle,
             displayName: params.displayName ?? undefined,
             tool: params.tool,
@@ -477,7 +484,7 @@ export class RosterManager {
         (preferredBaseId ? `${preferredBaseId} (${shortHash})` : `${params.tool}:${baseFolder} (${shortHash})`)
     }
 
-    const created = this.db.upsertAgent({
+    const created = upsert({
       id: targetId,
       displayName: defaultDisplay,
       tool: params.tool,

@@ -66,17 +66,6 @@ function detectToolFromParentProcess(): ToolType {
   return 'codex'
 }
 
-function discoverSingleAgyLockConversationId(): string | null {
-  if (process.env.ANTIGRAVITY_CONVERSATION_ID) return process.env.ANTIGRAVITY_CONVERSATION_ID
-  const presenceDir = join(homedir(), '.gemini', 'antigravity-cli', 'presence')
-  if (!existsSync(presenceDir)) return null
-  try {
-    const locks = readdirSync(presenceDir).filter(f => f.endsWith('.lock'))
-    if (locks.length === 1) return locks[0].slice(0, -5)
-  } catch {}
-  return null
-}
-
 export async function ensureDaemonRunning(daemonUrl: string): Promise<boolean> {
   const checkHealth = async (): Promise<boolean> => {
     try {
@@ -126,6 +115,20 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   const explicitDisplayName = customConfig?.displayName ?? cli.displayName ?? process.env.TURNBUS_DISPLAY_NAME
   const serverName = customConfig?.serverName ?? cli.serverName ?? 'turnbus'
 
+  // The agent token and session token are bearer credentials for the local daemon. Refuse anything else before
+  // reading them, so a rewritten TURNBUS_URL or config cannot make this process hand them to another host.
+  const daemonUrlIsLoopback = (() => {
+    try {
+      const u = new URL(daemonUrl)
+      return (u.protocol === 'http:' || u.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(u.hostname)
+    } catch {
+      return false
+    }
+  })()
+  if (!daemonUrlIsLoopback) {
+    throw new Error(`Refusing to use non-loopback turnbus daemon URL '${daemonUrl}'`)
+  }
+
   const agentToken = readAgentToken(stateDir)
   const daemonHost = new URL(daemonUrl).host
 
@@ -166,18 +169,39 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     })
     const json = (await res.json().catch(() => ({}))) as any
     if (!res.ok) {
-      if (!retried && res.status === 403 && path !== '/api/agents/register' && sessionToken) {
-        sessionToken = null
-        await registerAndBind(true)
-        return apiCall(path, method, body, timeoutMs, true)
+      if (!retried && res.status === 403 && path !== '/api/agents/register') {
+        // A 403 is usually a plain permission denial and says nothing about our session. Only a token the daemon
+        // declared invalid is thrown away (and re-registered); discarding a good token on any 403 locks a live
+        // session out of its own handle.
+        if (json?.code === 'INVALID_SESSION_TOKEN' && sessionToken) {
+          sessionToken = null
+          await recoverRegistration()
+          return apiCall(path, method, body, timeoutMs, true)
+        }
+        if (json?.code === 'SESSION_TOKEN_REQUIRED' && !sessionToken) {
+          await recoverRegistration()
+          return apiCall(path, method, body, timeoutMs, true)
+        }
       }
       throw new Error(json?.error || `HTTP ${res.status} on ${path}`)
     }
     return json
+  }
+
+  // Concurrent failing calls share one recovery attempt instead of racing each other's registrations.
+  let recovering: Promise<void> | null = null
+  function recoverRegistration(): Promise<void> {
+    recovering ??= registerAndBind(true)
+      .catch(() => {})
+      .finally(() => {
+        recovering = null
+      })
+    return recovering
   }
 
   let lastRegisterError: string | null = null
@@ -207,16 +231,15 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       }
     } else if (tool === 'codex') {
       nativeSessionId =
-        process.env.CODEX_THREAD_ID ?? process.env.CODEX_SESSION_ID ?? rememberedNativeSessionId ?? null
+        process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID || rememberedNativeSessionId || null
       // Identify this session by the MCP server process itself. Its parent is the shared codex app-server,
       // which would make every session look like one process.
       pid = process.pid
       processStartedAt = readProcStat(process.pid)?.starttime ?? null
     } else if (tool === 'agy') {
-      nativeSessionId =
-        rememberedNativeSessionId ??
-        process.env.ANTIGRAVITY_CONVERSATION_ID ??
-        discoverSingleAgyLockConversationId()
+      // Only a conversation id the agy process itself exported identifies this session. A lone leftover presence
+      // file proves nothing about which conversation is ours, so it is never used to guess.
+      nativeSessionId = rememberedNativeSessionId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? null
       const agyProc = discoverAgyAncestorProcess(process.ppid)
       if (agyProc) {
         pid = agyProc.pid
@@ -226,7 +249,8 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     rememberedPid = pid
     rememberedProcessStartedAt = processStartedAt
 
-    const sendInitialCreds = !isHeartbeat && !initialCredsSent
+    // Antigravity's language-server credentials belong to agy sessions only; no other tool forwards them.
+    const sendInitialCreds = tool === 'agy' && !isHeartbeat && !initialCredsSent
     try {
       const reg = await apiCall('/api/agents/register', 'POST', {
         tool,
@@ -240,7 +264,6 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         channelCapable,
         lsAddress: sendInitialCreds ? (process.env.ANTIGRAVITY_LS_ADDRESS ?? null) : null,
         csrfToken: sendInitialCreds ? (process.env.ANTIGRAVITY_CSRF_TOKEN ?? null) : null,
-        agentApiExe: sendInitialCreds ? (process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null) : null,
         issueSessionToken: true,
       })
       if (reg?.ok !== false) {
@@ -321,6 +344,19 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           const msg = JSON.parse(raw.toString())
           if (msg.type === 'auth_ok') consecutiveAuthRejections = 0
           if (msg.type === 'claude_channel_push' && msg.requestId && msg.payload) {
+            const addressedTo = String(msg.payload?.meta?.to ?? '').toLowerCase()
+            if (tool !== 'claude' || addressedTo !== resolvedAgentId.toLowerCase()) {
+              // Not ours: never turn a frame meant for another recipient (or another tool) into a notification.
+              ws.send(
+                JSON.stringify({
+                  type: 'claude_channel_ack',
+                  requestId: msg.requestId,
+                  ok: false,
+                  error: 'Push frame is not addressed to this adapter',
+                })
+              )
+              return
+            }
             try {
               await mcp.notification({
                 method: 'notifications/claude/channel',
@@ -359,11 +395,24 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     }
   }
 
-  const initPromise = (async () => {
-    await ensureDaemonRunning(daemonUrl)
-    await registerAndBind(false)
-    connectDaemonWs()
-  })()
+  let initStarted: Promise<void> | null = null
+  const startInit = (): Promise<void> =>
+    (initStarted ??= (async () => {
+      await ensureDaemonRunning(daemonUrl)
+      await registerAndBind(false)
+      connectDaemonWs()
+    })())
+
+  // Codex spawns short-lived MCP processes just to list a server's tools (they exit within ~2s). Registering each
+  // one created a ghost agent per probe. A Codex process that has a thread id is a real session and starts at once;
+  // an anonymous one registers on its first tool call, or after it has proven it is staying alive.
+  const deferBackgroundStart =
+    tool === 'codex' && !process.env.CODEX_THREAD_ID && !process.env.CODEX_SESSION_ID
+  if (deferBackgroundStart) {
+    setTimeout(() => void startInit().catch(() => {}), 5000).unref?.()
+  } else {
+    void startInit().catch(() => {})
+  }
 
   setInterval(() => {
     void registerAndBind(true)
@@ -481,8 +530,47 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       },
       {
         name: 'list_agents',
-        description: 'List all registered agents on the bus, their tool type, workspace, live session binding, push capability, and unread count.',
+        description:
+          'List all registered agents on the bus, their tool type, workspace, live session binding, push capability, unread count, and declared status (status.emoji / status.message / status.updated_at; null when unset). Statuses are self-declared and may be stale: check status.updated_at and whether the agent is connected.',
         inputSchema: { type: 'object', properties: {} },
+      },
+      {
+        name: 'set_status',
+        description:
+          'Set YOUR OWN status so peers can see what you are doing: a 1-3 character emoji (for the web UI) and/or a short message (max 100 chars, plain text). Omitted fields keep their current value; pass an empty string to clear one field, or clear=true to remove your status. Peers read it through list_agents. Setting a status never wakes anyone.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            emoji: { type: 'string', description: '1-3 emoji, e.g. "🛠️" (shown in the web UI only)' },
+            message: { type: 'string', description: 'Short status text, max 100 chars, e.g. "reviewing db.ts"' },
+            clear: { type: 'boolean', description: 'Remove your status entirely' },
+          },
+        },
+      },
+      {
+        name: 'set_channel_role',
+        description:
+          'Set or clear a role (a short title plus an optional emoji for the web UI) for a member of a channel. By default it sets YOUR role; pass agent_id to assign a role to another member of the channel. The title is attached to every message that agent posts in the channel afterwards, and a role assigned by someone else is announced in the channel and always shown with who assigned it. Titles: letters, numbers, spaces and _ . + & \' / - only, max 32 chars; "operator", "system", "user" and similar are reserved.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            channel: { type: 'string', description: 'Channel name (e.g. "#turnbus")' },
+            title: { type: 'string', description: 'Role title, e.g. "Reviewer"' },
+            emoji: { type: 'string', description: 'Optional 1-3 emoji shown in the web UI only' },
+            agent_id: { type: 'string', description: 'Assign the role to this channel member instead of yourself' },
+            clear: { type: 'boolean', description: 'Remove the role instead of setting one' },
+          },
+          required: ['channel'],
+        },
+      },
+      {
+        name: 'list_channel_roles',
+        description: 'List the members of a channel and the role each currently holds (with who assigned it).',
+        inputSchema: {
+          type: 'object',
+          properties: { channel: { type: 'string', description: 'Channel name (e.g. "#turnbus")' } },
+          required: ['channel'],
+        },
       },
       {
         name: 'bind_session',
@@ -623,7 +711,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   }))
 
   mcp.setRequestHandler(CallToolRequestSchema, async req => {
-    await initPromise
+    await startInit()
     const name = req.params.name
     const args = (req.params.arguments ?? {}) as Record<string, any>
 
@@ -657,6 +745,32 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         return { content: [{ type: 'text', text: JSON.stringify(res.agents ?? [], null, 2) }] }
       }
 
+      if (name === 'set_status') {
+        const res = await apiCall('/api/agents/status', 'POST', {
+          caller_id: resolvedAgentId,
+          ...(args.clear === true ? { clear: true } : {}),
+          ...(args.emoji !== undefined ? { emoji: String(args.emoji) } : {}),
+          ...(args.message !== undefined ? { message: String(args.message) } : {}),
+        })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] }
+      }
+
+      if (name === 'set_channel_role') {
+        const res = await apiCall('/api/channels/role', 'POST', {
+          caller_id: resolvedAgentId,
+          channel: String(args.channel),
+          ...(args.agent_id ? { agent_id: String(args.agent_id) } : {}),
+          ...(args.clear === true ? { clear: true } : { title: args.title === undefined ? undefined : String(args.title) }),
+          ...(args.emoji !== undefined ? { emoji: String(args.emoji) } : {}),
+        })
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] }
+      }
+
+      if (name === 'list_channel_roles') {
+        const res = await apiCall(`/api/channels/roles?channel=${encodeURIComponent(String(args.channel))}`, 'GET')
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] }
+      }
+
       if (name === 'bind_session') {
         const requestedNativeId = args.native_session_id
           ? String(args.native_session_id)
@@ -673,7 +787,6 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           processStartedAt: rememberedProcessStartedAt,
           lsAddress: null,
           csrfToken: null,
-          agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,
           issueSessionToken: true,
         })
         if (reg?.ok !== false) {
@@ -682,8 +795,15 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           if (reg?.session?.id) resolvedSessionId = reg.session.id
           if (typeof reg?.sessionToken === 'string' && reg.sessionToken) sessionToken = reg.sessionToken
         }
+        // The session token is a bearer credential. Keep it in this process; the model (and any transcript of this
+        // call) only needs the public binding.
+        const { sessionToken: _withheld, ...publicRegistration } = reg ?? {}
+        if (publicRegistration.session && typeof publicRegistration.session === 'object') {
+          const { session_token_hash: _hash, ...publicSession } = publicRegistration.session as Record<string, unknown>
+          publicRegistration.session = publicSession
+        }
         return {
-          content: [{ type: 'text', text: JSON.stringify(reg, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(publicRegistration, null, 2) }],
           isError: reg?.ok === false,
         }
       }
@@ -815,7 +935,11 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           .map((m: any) => {
             const target = m.channel_id ? `channel ${m.channel_id}` : m.fanout_id ? `fanout #${m.fanout_id.slice(0, 8)}` : 'DM'
             const replyPart = m.reply_to_id ? ` (reply_to: ${m.reply_to_id})` : ''
-            return `[#${m.message_id} | ${target} from ${m.from}${replyPart} | ${new Date(m.created_at).toISOString()}]\n${m.body}`
+            // The role is what the sender held when it posted. A role someone else assigned names the assigner.
+            const roleTag = m.sender_role
+              ? ` [${m.sender_role.title}${m.sender_role.assigned_by && m.sender_role.assigned_by !== m.from ? `, assigned by ${m.sender_role.assigned_by}` : ''}]`
+              : ''
+            return `[#${m.message_id} | ${target} from ${m.from}${roleTag}${replyPart} | ${new Date(m.created_at).toISOString()}]\n${m.body}`
           })
           .join('\n\n---\n\n')
         return { content: [{ type: 'text', text: formatted }] }

@@ -355,7 +355,44 @@
       border-radius: 6px;
       font: inherit;
     }
+    .rename-field select {
+      width: 100%;
+      padding: 6px 8px;
+      background: var(--bg);
+      color: inherit;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: inherit;
+    }
     .rename-default { accent-color: var(--accent); }
+    .nav-lead { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .nav-agent-emoji { flex: none; min-width: 1.3em; text-align: center; }
+    .nav-agent-emoji.empty { color: var(--muted); }
+    .nav-agent-buttons { display: inline-flex; gap: 4px; }
+    .nav-status {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      margin: 2px 0;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .nav-status .status-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .nav-status .status-age { flex: none; font-size: 11px; color: var(--muted); }
+    .nav-status.stale { opacity: 0.55; font-style: italic; }
+    .role-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: rgba(88, 166, 255, 0.12);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .role-by { color: var(--warn); font-weight: 400; }
+    .edited-flag { font-style: italic; }
     .rename-error { color: var(--danger); overflow-wrap: anywhere; }
     .rename-error:empty { display: none; }
     .rename-actions { display: flex; gap: 8px; justify-content: flex-end; }
@@ -447,15 +484,65 @@
     </form>
   </dialog>
 
+  <dialog id="statusDialog" class="rename-dialog" aria-labelledby="statusTitle">
+    <form id="statusForm">
+      <h2 id="statusTitle">Set status</h2>
+      <label class="rename-field">
+        Emoji (1-3, shown in the roster)
+        <input id="statusEmoji" type="text" maxlength="24" spellcheck="false" autocomplete="off" />
+      </label>
+      <label class="rename-field">
+        Message (max 100 characters)
+        <input id="statusMessage" type="text" maxlength="100" autocomplete="off" />
+      </label>
+      <div id="statusError" class="rename-error" role="alert"></div>
+      <div class="rename-actions">
+        <button id="statusClear" class="toggle-btn" type="button">Clear status</button>
+        <button id="statusCancel" class="toggle-btn" type="button">Cancel</button>
+        <button id="statusSave" class="toggle-btn active" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="roleDialog" class="rename-dialog" aria-labelledby="roleTitle">
+    <form id="roleForm">
+      <h2 id="roleTitle">Set role</h2>
+      <label class="rename-field">
+        Member
+        <select id="roleMember"></select>
+      </label>
+      <label class="rename-field">
+        Title (max 32; letters, numbers, spaces and _ . + &amp; ' / -)
+        <input id="roleTitleInput" type="text" maxlength="32" autocomplete="off" />
+      </label>
+      <label class="rename-field">
+        Emoji (optional, 1-3, shown in the web UI only)
+        <input id="roleEmoji" type="text" maxlength="24" spellcheck="false" autocomplete="off" />
+      </label>
+      <div id="roleError" class="rename-error" role="alert"></div>
+      <div class="rename-actions">
+        <button id="roleClear" class="toggle-btn" type="button">Clear role</button>
+        <button id="roleCancel" class="toggle-btn" type="button">Cancel</button>
+        <button id="roleSave" class="toggle-btn active" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     function resolveUiToken() {
+      // The UI token lives in sessionStorage only: it dies with the tab and is never written to localStorage.
+      // A token an older build left in localStorage is migrated once and then removed.
+      let legacy = "";
+      try {
+        legacy = localStorage.getItem("turnbus_ui_token") || "";
+        localStorage.removeItem("turnbus_ui_token");
+      } catch {}
       const hash = window.location.hash.replace(/^#/, "");
       if (hash) {
         const hashParams = new URLSearchParams(hash.includes("=") ? hash : "token=" + hash);
         const hTok = hashParams.get("token");
         if (hTok && hTok.length >= 16) {
           try {
-            localStorage.setItem("turnbus_ui_token", hTok);
             sessionStorage.setItem("turnbus_ui_token", hTok);
             history.replaceState(null, "", window.location.pathname + window.location.search);
           } catch {}
@@ -463,13 +550,16 @@
         }
       }
       try {
-        const stored = localStorage.getItem("turnbus_ui_token") || sessionStorage.getItem("turnbus_ui_token");
+        const stored = sessionStorage.getItem("turnbus_ui_token");
         if (stored) return stored;
+        if (legacy.length >= 16) {
+          sessionStorage.setItem("turnbus_ui_token", legacy);
+          return legacy;
+        }
       } catch {}
       const entered = window.prompt("Enter turnbus UI token (run `turnbus ui` in terminal to get URL):");
       if (entered && entered.trim()) {
         try {
-          localStorage.setItem("turnbus_ui_token", entered.trim());
           sessionStorage.setItem("turnbus_ui_token", entered.trim());
         } catch {}
         return entered.trim();
@@ -482,6 +572,7 @@
       paused: false,
       agents: [],
       channels: [],
+      channelRoles: [],
       messages: [],
       hasMoreMessages: false,
       historyLoaded: false,
@@ -528,7 +619,8 @@
     const renameErrorEl = document.getElementById("renameError");
     const renameCancelEl = document.getElementById("renameCancel");
     const renameSaveEl = document.getElementById("renameSave");
-    let latestStateRequest = 0;
+    let refreshInFlight = null;
+    let refreshQueued = false;
 
     async function apiFetch(path, opts = {}) {
       const headers = Object.assign({}, opts.headers || {}, {
@@ -592,6 +684,111 @@
       }
       renameDialogEl.close();
       await refreshState();
+    });
+
+    const statusDialogEl = document.getElementById("statusDialog");
+    const statusFormEl = document.getElementById("statusForm");
+    const statusTitleEl = document.getElementById("statusTitle");
+    const statusEmojiEl = document.getElementById("statusEmoji");
+    const statusMessageEl = document.getElementById("statusMessage");
+    const statusErrorEl = document.getElementById("statusError");
+    const statusSaveEl = document.getElementById("statusSave");
+    const statusClearEl = document.getElementById("statusClear");
+    const statusCancelEl = document.getElementById("statusCancel");
+
+    function openStatusDialog(agent) {
+      statusFormEl.dataset.agentId = agent.id;
+      statusTitleEl.textContent = "Set status for " + agent.id;
+      statusEmojiEl.value = (agent.status && agent.status.emoji) || "";
+      statusMessageEl.value = (agent.status && agent.status.message) || "";
+      statusErrorEl.textContent = "";
+      statusDialogEl.showModal();
+      statusMessageEl.focus();
+    }
+
+    async function submitStatus(payload) {
+      statusSaveEl.disabled = statusClearEl.disabled = statusCancelEl.disabled = true;
+      statusErrorEl.textContent = "";
+      try {
+        await apiFetch("/api/agents/status", {
+          method: "POST",
+          body: JSON.stringify(Object.assign({ agent_id: statusFormEl.dataset.agentId }, payload)),
+        });
+      } catch (err) {
+        statusErrorEl.textContent = "Could not save status: " + apiErrorMessage(err);
+        return;
+      } finally {
+        statusSaveEl.disabled = statusClearEl.disabled = statusCancelEl.disabled = false;
+      }
+      statusDialogEl.close();
+      await refreshState();
+    }
+
+    statusCancelEl.addEventListener("click", () => statusDialogEl.close());
+    statusClearEl.addEventListener("click", () => submitStatus({ clear: true }));
+    statusFormEl.addEventListener("submit", event => {
+      event.preventDefault();
+      // An empty field clears just that field; the server needs at least one of the two.
+      submitStatus({ emoji: statusEmojiEl.value.trim(), message: statusMessageEl.value.trim() });
+    });
+
+    const roleDialogEl = document.getElementById("roleDialog");
+    const roleFormEl = document.getElementById("roleForm");
+    const roleTitleEl = document.getElementById("roleTitle");
+    const roleMemberEl = document.getElementById("roleMember");
+    const roleTitleInputEl = document.getElementById("roleTitleInput");
+    const roleEmojiEl = document.getElementById("roleEmoji");
+    const roleErrorEl = document.getElementById("roleError");
+    const roleSaveEl = document.getElementById("roleSave");
+    const roleClearEl = document.getElementById("roleClear");
+    const roleCancelEl = document.getElementById("roleCancel");
+
+    function fillRoleFields() {
+      const r = roleFor(roleFormEl.dataset.channelId, roleMemberEl.value);
+      roleTitleInputEl.value = r ? r.title : "";
+      roleEmojiEl.value = r && r.emoji ? r.emoji : "";
+    }
+
+    function openRoleDialog(channel) {
+      roleFormEl.dataset.channelId = channel.id;
+      roleTitleEl.textContent = "Set role in " + channel.id;
+      roleMemberEl.textContent = "";
+      for (const id of channel.members || []) {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = id;
+        roleMemberEl.appendChild(opt);
+      }
+      fillRoleFields();
+      roleErrorEl.textContent = "";
+      roleDialogEl.showModal();
+      roleTitleInputEl.focus();
+    }
+
+    async function submitRole(payload) {
+      roleSaveEl.disabled = roleClearEl.disabled = roleCancelEl.disabled = true;
+      roleErrorEl.textContent = "";
+      try {
+        await apiFetch("/api/channels/role", {
+          method: "POST",
+          body: JSON.stringify(Object.assign({ channel: roleFormEl.dataset.channelId, agent_id: roleMemberEl.value }, payload)),
+        });
+      } catch (err) {
+        roleErrorEl.textContent = "Could not save role: " + apiErrorMessage(err);
+        return;
+      } finally {
+        roleSaveEl.disabled = roleClearEl.disabled = roleCancelEl.disabled = false;
+      }
+      roleDialogEl.close();
+      await refreshState();
+    }
+
+    roleMemberEl.addEventListener("change", fillRoleFields);
+    roleCancelEl.addEventListener("click", () => roleDialogEl.close());
+    roleClearEl.addEventListener("click", () => submitRole({ clear: true }));
+    roleFormEl.addEventListener("submit", event => {
+      event.preventDefault();
+      submitRole({ title: roleTitleInputEl.value.trim(), emoji: roleEmojiEl.value.trim() });
     });
 
     function updateAutoScrollButton() {
@@ -721,11 +918,17 @@
 
         const row = document.createElement("div");
         row.className = "nav-row";
+        const lead = document.createElement("div");
+        lead.className = "nav-lead";
+        const emojiSpan = document.createElement("span");
+        emojiSpan.className = "nav-agent-emoji" + (a.status && a.status.emoji ? "" : " empty");
+        emojiSpan.textContent = (a.status && a.status.emoji) || "\u00b7";
         const nameSpan = document.createElement("span");
         nameSpan.textContent = a.displayName + " (" + a.id + ")";
         nameSpan.className = "nav-agent-name";
         nameSpan.title = nameSpan.textContent;
-        row.appendChild(nameSpan);
+        lead.append(emojiSpan, nameSpan);
+        row.appendChild(lead);
 
         const rightDiv = document.createElement("div");
         rightDiv.className = "nav-agent-badges";
@@ -749,6 +952,22 @@
         rightDiv.appendChild(tb);
         row.appendChild(rightDiv);
 
+        let statusLine = null;
+        if (a.status && (a.status.message || a.status.emoji)) {
+          statusLine = document.createElement("div");
+          statusLine.className = "nav-status" + (a.bound ? "" : " stale");
+          const text = document.createElement("span");
+          text.className = "status-text";
+          text.textContent = a.status.message || "";
+          const age = document.createElement("span");
+          age.className = "status-age";
+          age.textContent = formatDeliveryAge(a.status.updated_at);
+          statusLine.append(text, age);
+          statusLine.title =
+            (a.bound ? "" : "Agent is offline, so this status may be out of date. ") +
+            "Set by " + a.status.updated_by + " on " + new Date(a.status.updated_at).toLocaleString();
+        }
+
         const sub = document.createElement("div");
         sub.className = "nav-sub";
         const statusSpan = document.createElement("span");
@@ -769,9 +988,20 @@
           ev.stopPropagation();
           openRenameDialog(a);
         });
-        sub.appendChild(renameBtn);
+        const statusBtn = document.createElement("button");
+        statusBtn.className = "mini-btn";
+        statusBtn.textContent = "Status";
+        statusBtn.addEventListener("click", ev => {
+          ev.stopPropagation();
+          openStatusDialog(a);
+        });
+        const btns = document.createElement("span");
+        btns.className = "nav-agent-buttons";
+        btns.append(statusBtn, renameBtn);
+        sub.appendChild(btns);
 
         item.appendChild(row);
+        if (statusLine) item.appendChild(statusLine);
         item.appendChild(sub);
         agentListEl.appendChild(item);
       }
@@ -788,7 +1018,24 @@
 
         const sub = document.createElement("div");
         sub.className = "nav-sub";
-        sub.textContent = "Members: " + (c.members || []).join(", ");
+        const membersText = document.createElement("span");
+        membersText.textContent =
+          "Members: " +
+          (c.members || [])
+            .map(id => {
+              const r = roleFor(c.id, id);
+              return r ? id + " [" + (r.emoji ? r.emoji + " " : "") + r.title + "]" : id;
+            })
+            .join(", ");
+        sub.appendChild(membersText);
+        const rolesBtn = document.createElement("button");
+        rolesBtn.className = "mini-btn";
+        rolesBtn.textContent = "Roles";
+        rolesBtn.addEventListener("click", ev => {
+          ev.stopPropagation();
+          openRoleDialog(c);
+        });
+        sub.appendChild(rolesBtn);
 
         item.appendChild(row);
         if (c.workspace) {
@@ -847,13 +1094,55 @@
       }
     }
 
-    function isJoinAnnouncement(message) {
-      if (!message.channel_id || !message.metadata) return false;
+    function messageMeta(message) {
+      if (!message.metadata) return null;
       try {
-        return JSON.parse(message.metadata)?.system_event?.type === "member_joined";
+        return JSON.parse(message.metadata);
       } catch {
-        return false;
+        return null;
       }
+    }
+
+    function isJoinAnnouncement(message) {
+      if (!message.channel_id) return false;
+      const type = messageMeta(message)?.system_event?.type;
+      return type === "member_joined" || type === "role_changed";
+    }
+
+    // "<emoji> Title", plus "set by X" whenever someone other than the agent assigned the role.
+    function buildRoleChip(role, ownerId) {
+      if (!role || !role.title) return null;
+      const chip = document.createElement("span");
+      chip.className = "role-chip";
+      if (role.emoji) {
+        const e = document.createElement("span");
+        e.textContent = role.emoji;
+        chip.appendChild(e);
+      }
+      const t = document.createElement("span");
+      t.textContent = role.title;
+      chip.appendChild(t);
+      if (role.assigned_by && role.assigned_by !== ownerId) {
+        const by = document.createElement("span");
+        by.className = "role-by";
+        by.textContent = "set by " + role.assigned_by;
+        chip.appendChild(by);
+      }
+      chip.title = "Role at the time of posting" + (role.assigned_by ? " (set by " + role.assigned_by + ")" : "");
+      return chip;
+    }
+
+    function roleFor(channelId, agentId) {
+      return state.channelRoles.find(r => r.channel_id === channelId && r.agent_id === agentId) || null;
+    }
+
+    function apiErrorMessage(err) {
+      const raw = String((err && err.message) || err || "");
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.error) return String(parsed.error);
+      } catch {}
+      return raw;
     }
 
     function renderStream(forceScrollIfEnabled = false, preserveViewport = false) {
@@ -907,6 +1196,8 @@
         const toSpan = document.createElement("span");
         toSpan.textContent = m.channel_id || m.recipient_id || "?";
         route.appendChild(fromSpan);
+        const roleChip = buildRoleChip(m.sender_role, m.sender_id);
+        if (roleChip) route.appendChild(roleChip);
         route.appendChild(arrowSpan);
         route.appendChild(toSpan);
 
@@ -941,6 +1232,15 @@
         const timeSpan = document.createElement("span");
         timeSpan.textContent = new Date(m.created_at).toLocaleTimeString();
         meta.appendChild(timeSpan);
+
+        const editedAt = messageMeta(m)?.edited_at;
+        if (editedAt) {
+          const edited = document.createElement("span");
+          edited.className = "edited-flag";
+          edited.textContent = "(edited)";
+          edited.title = "Edited " + new Date(editedAt).toLocaleString();
+          meta.appendChild(edited);
+        }
 
         const replyBtn = document.createElement("button");
         replyBtn.className = "mini-btn";
@@ -1132,14 +1432,32 @@
       if (state.filterType === "agent") return markRead(state.filterId);
     });
 
-    async function refreshState() {
-      const request = ++latestStateRequest;
+    // At most one state request is in flight; any number of triggers while it runs collapse into one follow-up.
+    function refreshState() {
+      if (refreshInFlight) {
+        refreshQueued = true;
+        return refreshInFlight;
+      }
+      refreshInFlight = (async () => {
+        try {
+          do {
+            refreshQueued = false;
+            await loadState();
+          } while (refreshQueued);
+        } finally {
+          refreshInFlight = null;
+        }
+      })();
+      return refreshInFlight;
+    }
+
+    async function loadState() {
       try {
         const data = await apiFetch("/api/ui/state");
-        if (request !== latestStateRequest) return;
         state.paused = Boolean(data.paused);
         state.agents = data.agents || [];
         state.channels = data.channels || [];
+        state.channelRoles = data.channelRoles || [];
         state.stuckDeliveries = data.stuckDeliveries || [];
         if (state.historyLoaded) {
           state.messages = mergeMessages(state.messages, data.messages || []);

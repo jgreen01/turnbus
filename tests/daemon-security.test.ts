@@ -245,10 +245,11 @@ describe('daemon HTTP & WebSocket security hardening', () => {
       }).then(r => r.json() as Promise<any>)
       expect(typeof aliceReg.sessionToken).toBe('string')
 
-      // Hook-style registration with issueSessionToken=false must not echo alice's sessionToken
+      // Hook-style registration with issueSessionToken=false must not echo alice's sessionToken.
+      // The hook authenticates with the UI token; an agent token may not refresh a live handle's credentials.
       const hookReg = await fetch(`${baseUrl}/api/agents/register`, {
         method: 'POST',
-        headers: baseHeaders,
+        headers: { ...baseHeaders, Authorization: `Bearer ${daemon.auth.uiToken}` },
         body: JSON.stringify({
           tool: 'agy',
           explicitAgentId: 'alice',

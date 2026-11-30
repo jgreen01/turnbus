@@ -1,9 +1,9 @@
-import { existsSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import WebSocket from 'ws'
-import { AttemptOutcome, MessageRecord } from '../db.ts'
-import { formatPeerEnvelopeText } from './claude.ts'
+import { AttemptOutcome } from '../db.ts'
+import { formatPeerEnvelopeText, type PushMessage } from './claude.ts'
 
 export interface CodexRpcOptions {
   socketPath?: string
@@ -31,6 +31,7 @@ export function getDefaultCodexSocketPath(): string {
 }
 
 interface PendingCodexRpc {
+  ws: WebSocket
   method: string
   requestSent: boolean
   resolve: (val: { result: any; requestSent: boolean }) => void
@@ -58,18 +59,20 @@ class PooledCodexWsConnection {
 
   private scheduleIdleClose(): void {
     this.clearIdleTimer()
-    if (this.pending.size > 0 || !this.ws) return
-    ;(this.ws as any)._socket?.unref?.()
+    const ws = this.ws
+    if (this.pending.size > 0 || ws?.readyState !== WebSocket.OPEN || this.readyPromise) return
+    ;(ws as any)._socket?.unref?.()
     this.idleTimer = setTimeout(() => {
-      if (this.pending.size === 0) {
+      if (this.ws === ws && this.pending.size === 0) {
         this.close()
       }
     }, 5000)
     this.idleTimer.unref?.()
   }
 
-  private failAllPending(reason: string): void {
+  private failPending(ws: WebSocket, reason: string): void {
     for (const [id, p] of this.pending.entries()) {
+      if (p.ws !== ws) continue
       clearTimeout(p.timer)
       this.pending.delete(id)
       const err = new Error(reason) as Error & { requestSent?: boolean }
@@ -84,32 +87,35 @@ class PooledCodexWsConnection {
     this.ws = null
     this.readyPromise = null
     if (ws) {
+      this.failPending(ws, 'Codex WebSocket control connection closed')
       try {
         ws.close()
       } catch {}
     }
-    this.failAllPending('Codex WebSocket control connection closed')
   }
 
   private async ensureReady(timeoutMs: number): Promise<WebSocket> {
+    if (this.readyPromise) return this.readyPromise
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.clearIdleTimer()
       ;(this.ws as any)._socket?.ref?.()
       return this.ws
     }
-    if (this.readyPromise) return this.readyPromise
-
+    this.clearIdleTimer()
+    const ws = new WebSocket(`ws+unix://${this.socketPath}:/`)
+    this.ws = ws
     this.readyPromise = new Promise<WebSocket>((resolve, reject) => {
       let settled = false
-      const ws = new WebSocket(`ws+unix://${this.socketPath}:/`)
       const initId = `turnbus-init-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
       const failInit = (err: Error & { requestSent?: boolean }) => {
         if (settled) return
         settled = true
         clearTimeout(initTimer)
-        this.readyPromise = null
-        if (this.ws === ws) this.ws = null
+        if (this.ws === ws) {
+          this.readyPromise = null
+          this.ws = null
+        }
         try {
           ws.terminate()
         } catch {}
@@ -153,6 +159,7 @@ class PooledCodexWsConnection {
         } catch {
           return
         }
+        if (this.ws !== ws || !msg || typeof msg !== 'object') return
 
         if (!settled && msg.id === initId) {
           if (msg.error) {
@@ -174,8 +181,8 @@ class PooledCodexWsConnection {
           return
         }
 
-        if (typeof msg.id === 'string' && this.pending.has(msg.id)) {
-          const p = this.pending.get(msg.id)!
+        const p = typeof msg.id === 'string' ? this.pending.get(msg.id) : undefined
+        if (p && p.ws === ws) {
           this.pending.delete(msg.id)
           clearTimeout(p.timer)
           if (msg.error) {
@@ -208,7 +215,7 @@ class PooledCodexWsConnection {
           return
         }
         if (this.ws === ws) this.ws = null
-        this.failAllPending(`Codex control WebSocket error: ${err?.message ?? String(err)}`)
+        this.failPending(ws, `Codex control WebSocket error: ${err?.message ?? String(err)}`)
       })
 
       ws.on('close', () => {
@@ -219,9 +226,11 @@ class PooledCodexWsConnection {
           failInit(e)
           return
         }
-        if (this.ws === ws) this.ws = null
-        this.clearIdleTimer()
-        this.failAllPending('Codex control socket closed before responding')
+        if (this.ws === ws) {
+          this.ws = null
+          this.clearIdleTimer()
+        }
+        this.failPending(ws, 'Codex control socket closed before responding')
       })
     })
 
@@ -230,12 +239,16 @@ class PooledCodexWsConnection {
 
   async call(method: string, params: unknown, timeoutMs: number): Promise<{ result: any; requestSent: boolean }> {
     const ws = await this.ensureReady(timeoutMs)
+    if (ws.readyState !== WebSocket.OPEN || this.ws !== ws) {
+      throw Object.assign(new Error('Codex control socket closed before send'), { requestSent: false })
+    }
     const reqId = `turnbus-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const payload = JSON.stringify({ jsonrpc: '2.0', id: reqId, method, params })
 
     return new Promise((resolve, reject) => {
       const entry: PendingCodexRpc = {
         method,
+        ws,
         requestSent: false,
         resolve,
         reject,
@@ -252,21 +265,21 @@ class PooledCodexWsConnection {
       }
       this.pending.set(reqId, entry)
 
-      ws.send(payload, err => {
-        if (err) {
-          if (!this.pending.has(reqId)) return
-          this.pending.delete(reqId)
+      try {
+        ws.send(payload, err => {
+          if (!err || !this.pending.delete(reqId)) return
           clearTimeout(entry.timer)
-          const sendErr = new Error(`Codex RPC '${method}' send failed: ${err.message}`) as Error & {
-            requestSent?: boolean
-          }
-          sendErr.requestSent = false
-          reject(sendErr)
+          reject(Object.assign(new Error(`Codex RPC '${method}' send failed: ${err.message}`), { requestSent: true }))
           this.scheduleIdleClose()
-        } else {
-          entry.requestSent = true
-        }
-      })
+        })
+        // Once handed to the socket, a disconnect cannot prove how much the peer received.
+        entry.requestSent = true
+      } catch (cause) {
+        this.pending.delete(reqId)
+        clearTimeout(entry.timer)
+        reject(Object.assign(new Error(`Codex RPC '${method}' could not be sent`, { cause }), { requestSent: false }))
+        this.scheduleIdleClose()
+      }
     })
   }
 }
@@ -285,13 +298,28 @@ export async function codexControlRpc(
   params: unknown,
   options: CodexRpcOptions = {}
 ): Promise<{ result: any; requestSent: boolean }> {
-  const socketPath = options.socketPath ?? getDefaultCodexSocketPath()
+  const configuredPath = options.socketPath ?? getDefaultCodexSocketPath()
   const timeoutMs = options.timeoutMs ?? 6000
-
-  if (!existsSync(socketPath)) {
-    const err = new Error(`Codex control socket not found at ${socketPath}`) as Error & { requestSent?: boolean }
-    err.requestSent = false
-    throw err
+  let socketPath: string
+  try {
+    socketPath = realpathSync(configuredPath)
+    const info = statSync(socketPath)
+    const uid = process.getuid?.()
+    if (!info.isSocket() || info.uid !== uid || (info.mode & 0o002) !== 0) {
+      throw new Error('Expected a socket owned by this user without world-write access')
+    }
+    let dir = dirname(socketPath)
+    for (;;) {
+      const parent = statSync(dir)
+      const stickyRootDir = parent.uid === 0 && (parent.mode & 0o1000) !== 0
+      if ((parent.uid !== uid && parent.uid !== 0) || ((parent.mode & 0o002) && !stickyRootDir)) {
+        throw new Error('Untrusted control socket directory')
+      }
+      if (dirname(dir) === dir) break
+      dir = dirname(dir)
+    }
+  } catch (cause) {
+    throw Object.assign(new Error(`Unavailable or untrusted Codex control socket at ${configuredPath}`, { cause }), { requestSent: false })
   }
 
   let conn = codexWsPool.get(socketPath)
@@ -354,7 +382,7 @@ export async function discoverLoadedCodexThreads(
   return threads
 }
 
-export function formatCodexEnvelope(message: MessageRecord): string {
+export function formatCodexEnvelope(message: PushMessage): string {
   return formatPeerEnvelopeText({
     message,
     recipientId: message.recipient_id ?? 'codex',
@@ -392,7 +420,7 @@ function isAmbiguousPostSendError(err: any): boolean {
 
 export async function deliverToCodexThread(params: {
   threadId: string
-  message: MessageRecord
+  message: PushMessage
   nativeClientMessageId: string
   rpc?: CodexRpcCaller
   socketPath?: string

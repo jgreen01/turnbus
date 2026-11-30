@@ -4,6 +4,7 @@ import { chmodSync, existsSync, realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, relative, resolve } from 'node:path'
 import { ensureStateDir } from './auth.ts'
+import { normalizeDisplayName } from './profile.ts'
 
 export type ToolType = 'claude' | 'codex' | 'agy' | 'user'
 export type WakeMode = 'mention' | 'always' | 'passive'
@@ -171,6 +172,23 @@ export function normalizeHandle(raw: string): string {
     throw new Error(`Invalid agent handle: '${raw}'`)
   }
   return clean
+}
+
+function singleLineLabel(value: string, maxLength: number): string {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim().slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+}
+
+function displayNameForWrite(input: string | undefined, existing: string | undefined, fallback: string): string {
+  if (input !== undefined && input !== '') return normalizeDisplayName(input)
+  if (!existing) return fallback
+  // Preserve valid Unicode names across heartbeats and bound older names that predate input validation.
+  try { return normalizeDisplayName(existing) } catch { return singleLineLabel(existing, 80) || fallback }
+}
+
+function validateIdentifierLength(value: string | null | undefined, name: string): void {
+  if (value != null && (typeof value !== 'string' || value.length > 256)) {
+    throw new Error(`${name} must be a string of at most 256 characters`)
+  }
 }
 
 export function parseChannelMentions(body: string, validMemberHandles: Set<string>): {
@@ -418,6 +436,27 @@ export class TurnBusDB {
     this.db.close()
   }
 
+  private checkedAliases(ownerId: string, targetId: string, raw: string[], keepOldId = false): string {
+    if (!Array.isArray(raw) || raw.length > 16) throw new Error('At most 16 aliases are allowed')
+    const aliases = new Set(raw.map(normalizeHandle))
+    if (aliases.has('user')) throw new Error("Reserved 'user' cannot be an alias")
+    aliases.delete(targetId)
+    if (keepOldId) aliases.add(ownerId)
+    if (aliases.size > 16) throw new Error('At most 16 aliases are allowed, including the previous handle')
+
+    const claims = JSON.stringify([targetId, ...aliases])
+    const collision = this.db.query(`
+      SELECT id FROM agents AS a WHERE a.id != ? AND (
+        a.id IN (SELECT value FROM json_each(?)) OR EXISTS (
+          SELECT 1 FROM json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) existing
+          WHERE existing.value IN (SELECT value FROM json_each(?))
+        )
+      ) LIMIT 1
+    `).get(ownerId, claims, claims)
+    if (collision) throw new Error('Handle or alias already belongs to another agent')
+    return JSON.stringify([...aliases])
+  }
+
   upsertAgent(params: {
     id: string
     displayName?: string
@@ -429,34 +468,35 @@ export class TurnBusDB {
   }): AgentRecord {
     const now = params.now ?? Date.now()
     const id = normalizeHandle(params.id)
-    const existing = this.getAgent(id)
-    const displayName =
-      params.displayName?.trim() ||
-      existing?.display_name ||
-      id.charAt(0).toUpperCase() + id.slice(1)
-    const aliasesJson = params.aliases ? JSON.stringify(params.aliases) : (existing?.aliases ?? '[]')
+    return this.db.transaction(() => {
+      const existing = this.getAgent(id)
+      const displayName = displayNameForWrite(params.displayName, existing?.display_name, id.charAt(0).toUpperCase() + id.slice(1))
+      const aliasesJson = existing && params.aliases === undefined
+        ? existing.aliases
+        : this.checkedAliases(id, id, params.aliases ?? [])
 
-    this.db.query(`
-      INSERT INTO agents (id, display_name, tool, workspace, aliases, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        display_name = excluded.display_name,
-        workspace = COALESCE(excluded.workspace, agents.workspace),
-        aliases = excluded.aliases,
-        updated_at = excluded.updated_at
-    `).run(id, displayName, params.tool, params.workspace ?? null, aliasesJson, now, now)
+      this.db.query(`
+        INSERT INTO agents (id, display_name, tool, workspace, aliases, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          display_name = excluded.display_name,
+          workspace = COALESCE(excluded.workspace, agents.workspace),
+          aliases = excluded.aliases,
+          updated_at = excluded.updated_at
+      `).run(id, displayName, params.tool, params.workspace ?? null, aliasesJson, now, now)
 
-    if (!existing && params.autoJoinGeneral !== false && params.tool !== 'user') {
-      const gen = this.db.query(`SELECT id FROM channels WHERE id = '#general' AND archived_at IS NULL`).get()
-      if (gen) {
-        this.db.query(`
-          INSERT OR IGNORE INTO channel_members (channel_id, agent_id, wake_mode)
-          VALUES ('#general', ?, 'mention')
-        `).run(id)
+      if (!existing && params.autoJoinGeneral !== false && params.tool !== 'user') {
+        const gen = this.db.query(`SELECT id FROM channels WHERE id = '#general' AND archived_at IS NULL`).get()
+        if (gen) {
+          this.db.query(`
+            INSERT OR IGNORE INTO channel_members (channel_id, agent_id, wake_mode)
+            VALUES ('#general', ?, 'mention')
+          `).run(id)
+        }
       }
-    }
 
-    return this.getAgent(id)!
+      return this.getAgent(id)!
+    }).immediate()
   }
 
   getAgent(id: string): AgentRecord | null {
@@ -490,29 +530,21 @@ export class TurnBusDB {
     const now = params.now ?? Date.now()
     const oldId = normalizeHandle(params.oldId)
     if (oldId === 'user') throw new Error("Cannot rename reserved 'user' handle")
-    const existing = this.getAgent(oldId)
-    if (!existing) throw new Error(`Unknown agent handle: '${oldId}'`)
 
     const targetId = params.newId ? normalizeHandle(params.newId) : oldId
     if (targetId === 'user') throw new Error("Cannot rename to reserved 'user' handle")
 
     const tx = this.db.transaction(() => {
-      const nextDisplayName = params.displayName?.trim() || existing.display_name
-      const nextAliases = params.aliases ? JSON.stringify(params.aliases) : existing.aliases
+      const existing = this.getAgent(oldId)
+      if (!existing) throw new Error(`Unknown agent handle: '${oldId}'`)
+      const nextDisplayName = displayNameForWrite(params.displayName, existing.display_name, targetId)
+      const nextAliases = this.checkedAliases(oldId, targetId, params.aliases ?? JSON.parse(existing.aliases), oldId !== targetId)
 
       if (targetId !== oldId) {
-        const collision = this.getAgent(targetId)
-        if (collision) {
-          throw new Error(`Target handle '${targetId}' already exists`)
-        }
-        // Add oldId as an alias on the renamed agent so references still resolve
-        const parsedAliases: string[] = JSON.parse(nextAliases || '[]')
-        if (!parsedAliases.includes(oldId)) parsedAliases.push(oldId)
-
         this.db.query(`
           INSERT INTO agents (id, display_name, tool, workspace, aliases, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(targetId, nextDisplayName, existing.tool, existing.workspace, JSON.stringify(parsedAliases), existing.created_at, now)
+        `).run(targetId, nextDisplayName, existing.tool, existing.workspace, nextAliases, existing.created_at, now)
 
         this.db.query(`UPDATE agent_sessions SET agent_id = ? WHERE agent_id = ?`).run(targetId, oldId)
         this.db.query(`UPDATE OR IGNORE channel_members SET agent_id = ? WHERE agent_id = ?`).run(targetId, oldId)
@@ -540,7 +572,7 @@ export class TurnBusDB {
       }
       return updated
     })
-    return tx()
+    return tx.immediate()
   }
 
   // ===========================================================================
@@ -551,20 +583,27 @@ export class TurnBusDB {
     description?: string
     members?: Array<{ agentId: string; wakeMode?: WakeMode }>
     reconcileMembers?: boolean
+    allowModifyExisting?: boolean
     now?: number
   }) {
     const chanId = normalizeChannelId(params.id)
     const now = params.now ?? Date.now()
+    const canModify = params.allowModifyExisting !== false
+    const description = singleLineLabel(params.description ?? '', 500)
     const tx = this.db.transaction(() => {
+      if (!canModify && this.db.query('SELECT 1 FROM channels WHERE id = ? AND archived_at IS NOT NULL').get(chanId)) {
+        throw new Error(`Channel '${chanId}' is archived`)
+      }
       this.db.query(`
         INSERT INTO channels (id, description, archived_at, created_at)
         VALUES (?, ?, NULL, ?)
         ON CONFLICT(id) DO UPDATE SET
-          description = CASE WHEN excluded.description != '' THEN excluded.description ELSE channels.description END,
+          description = COALESCE(NULLIF(excluded.description, ''), channels.description),
           archived_at = NULL
-      `).run(chanId, params.description ?? '', now)
+        WHERE ? OR channels.description = ''
+      `).run(chanId, description, now, Number(canModify))
 
-      if (params.reconcileMembers) {
+      if (canModify && params.reconcileMembers) {
         this.db.query(`DELETE FROM channel_members WHERE channel_id = ?`).run(chanId)
       }
 
@@ -582,13 +621,13 @@ export class TurnBusDB {
         this.db.query(`
           INSERT INTO channel_members (channel_id, agent_id, wake_mode)
           VALUES (?, ?, ?)
-          ON CONFLICT(channel_id, agent_id) DO UPDATE SET wake_mode = excluded.wake_mode
-        `).run(chanId, agent.id, effectiveMode)
+          ON CONFLICT(channel_id, agent_id) DO UPDATE SET wake_mode = excluded.wake_mode WHERE ?
+        `).run(chanId, agent.id, effectiveMode, Number(canModify))
       }
 
       return this.getChannel(chanId)!
     })
-    return tx()
+    return tx.immediate()
   }
 
   joinChannel(channelId: string, agentId: string, wakeMode?: WakeMode): { channel_id: string; agent_id: string; wake_mode: WakeMode } {
@@ -765,7 +804,7 @@ export class TurnBusDB {
         this.db.query(`
           INSERT INTO channels (id, description, workspace, archived_at, created_at)
           VALUES (?, ?, ?, NULL, ?)
-        `).run(chanId, `Workspace channel for ${canonWs}`, canonWs, now)
+        `).run(chanId, singleLineLabel(`Workspace channel for ${canonWs}`, 500), canonWs, now)
         this.db.query(`
           INSERT OR IGNORE INTO channel_members (channel_id, agent_id, wake_mode)
           VALUES (?, 'user', 'passive')
@@ -822,9 +861,9 @@ export class TurnBusDB {
             const joinedAgent = this.getAgent(info.agents[0])
             const joinedWs = canonicalizePath(joinedAgent?.workspace ?? canonWs) ?? canonWs
             const rel = relative(info.workspace, joinedWs)
-            const locSuffix = rel && rel !== '' && !rel.startsWith('..') ? ` (subfolder: ${rel})` : ''
+            const locSuffix = rel && rel !== '' && !rel.startsWith('..') ? ` (subfolder: ${singleLineLabel(rel, 500)})` : ''
             body = joinedAgent
-              ? `${joinedAgent.display_name} (${joinedAgent.id}, ${joinedAgent.tool}) joined ${channelId}${locSuffix}`
+              ? `${displayNameForWrite(undefined, joinedAgent.display_name, joinedAgent.id)} (${joinedAgent.id}, ${joinedAgent.tool}) joined ${channelId}${locSuffix}`
               : `${info.agents[0]} joined ${channelId}${locSuffix}`
           } else {
             body = `Joined ${channelId}: ${info.agents.join(', ')}`
@@ -877,6 +916,7 @@ export class TurnBusDB {
     rebound?: boolean
   } {
     const now = params.now ?? Date.now()
+    validateIdentifierLength(params.nativeSessionId, 'nativeSessionId')
     const leaseExpiresAt = now + (params.leaseMs ?? DEFAULT_SESSION_LEASE_MS)
     const agentId = normalizeHandle(params.agentId)
     const capabilitiesJson = JSON.stringify(params.capabilities ?? {})
@@ -1033,21 +1073,21 @@ export class TurnBusDB {
       .run(tokenHash, agentId.toLowerCase(), now).changes > 0
   }
 
-  findCurrentSessionByTokenHash(tokenHash: string, now = Date.now()): AgentSessionRecord | null {
-    const row = this.db
-      .query(
-        `SELECT * FROM agent_sessions WHERE session_token_hash = ? AND is_current = 1 AND lease_expires_at > ? LIMIT 1`
-      )
-      .get(tokenHash, now) as AgentSessionRecord | null
-    return row ?? null
+  findCurrentSessionByTokenHash(tokenHash: string, _now?: number): AgentSessionRecord | null {
+    return this.db.query<AgentSessionRecord, [string]>(`
+      SELECT * FROM agent_sessions WHERE session_token_hash = ? AND is_current = 1 LIMIT 1
+    `).get(tokenHash)
+  }
+
+  getLatestCurrentSession(agentId: string): AgentSessionRecord | null {
+    return this.db.query<AgentSessionRecord, [string]>(`
+      SELECT * FROM agent_sessions WHERE agent_id = ? AND is_current = 1 LIMIT 1
+    `).get(agentId.toLowerCase())
   }
 
   getCurrentSession(agentId: string, now = Date.now()): AgentSessionRecord | null {
-    const row = this.db.query(`
-      SELECT * FROM agent_sessions WHERE agent_id = ? AND is_current = 1
-    `).get(agentId.toLowerCase()) as AgentSessionRecord | null
-    if (!row || row.lease_expires_at <= now) return null
-    return row
+    const row = this.getLatestCurrentSession(agentId)
+    return row && row.lease_expires_at > now ? row : null
   }
 
   findCurrentSessionByPid(
@@ -1142,6 +1182,7 @@ export class TurnBusDB {
     const now = params.now ?? Date.now()
     const senderId = normalizeHandle(params.senderId)
     const recipientId = normalizeHandle(params.recipientId)
+    validateIdentifierLength(params.clientMessageId, 'clientMessageId')
     this.validateMessageBody(params.body)
 
     const tx = this.db.transaction(() => {
@@ -1296,6 +1337,7 @@ export class TurnBusDB {
   } {
     const now = params.now ?? Date.now()
     const senderId = normalizeHandle(params.senderId)
+    validateIdentifierLength(params.clientMessageId, 'clientMessageId')
     this.validateMessageBody(params.body)
 
     const uniqueRecipients = Array.from(
@@ -1350,7 +1392,10 @@ export class TurnBusDB {
 
       for (const recipientId of uniqueRecipients) {
         const msgId = randomUUID()
-        const perMsgClientId = params.clientMessageId ? `${params.clientMessageId}:${recipientId}` : null
+        let perMsgClientId = params.clientMessageId ? `${params.clientMessageId}:${recipientId}` : null
+        if (perMsgClientId && perMsgClientId.length > 256) {
+          perMsgClientId = `fanout:${createHash('sha256').update(perMsgClientId).digest('hex')}`
+        }
         this.db.query(`
           INSERT INTO messages (
             id, sender_id, sender_session_id, client_message_id,
@@ -1818,12 +1863,105 @@ export class TurnBusDB {
     }).immediate()
   }
 
+  private pruneInactiveAgents(now: number, staleBefore: number, ghostBefore: number): number {
+    const profileTables = new Set(this.db.query<{ name: string }, []>(`
+      SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('agent_status', 'channel_roles', 'message_roles')
+    `).all().map(row => row.name))
+    const profileChecks = [
+      profileTables.has('agent_status') && 'NOT EXISTS (SELECT 1 FROM agent_status WHERE agent_id = a.id OR updated_by = a.id)',
+      profileTables.has('channel_roles') && 'NOT EXISTS (SELECT 1 FROM channel_roles WHERE agent_id = a.id OR assigned_by = a.id)',
+      profileTables.has('message_roles') && 'NOT EXISTS (SELECT 1 FROM message_roles WHERE assigned_by = a.id)',
+    ].filter(Boolean)
+    const durableReferences = `
+      NOT EXISTS (SELECT 1 FROM workspace_rules r WHERE r.handle = a.id)
+      AND NOT EXISTS (SELECT 1 FROM fanouts f WHERE f.sender_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM reply_waits w WHERE w.caller_agent_id = a.id OR w.expected_replier_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM message_revisions r WHERE r.editor_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM channel_opt_outs o WHERE o.agent_id = a.id)
+      AND NOT EXISTS (
+        SELECT 1 FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
+        WHERE cm.agent_id = a.id AND (cm.wake_mode != 'mention' OR (c.workspace IS NULL AND c.id != '#general'))
+      )
+      ${profileChecks.map(check => `AND ${check}`).join(' ')}
+    `
+    const staleCount = this.db.query(`
+      DELETE FROM agents AS a WHERE a.tool != 'user' AND a.updated_at < ? AND a.aliases = '[]'
+        AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender_id = a.id OR m.recipient_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient_id = a.id)
+        AND ${durableReferences}
+      RETURNING id
+    `).all(staleBefore).length
+
+    // Only generated workspace registrations or provisional process claims get the short retention period.
+    const joinType = "CASE WHEN json_valid(m.metadata) THEN json_extract(m.metadata, '$.system_event.type') END"
+    const candidates = this.db.query<{ id: string }, [number, number]>(`
+      SELECT a.id FROM agents a WHERE a.tool != 'user' AND a.updated_at < ? AND a.aliases = '[]'
+        AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id AND s.is_current = 1 AND s.lease_expires_at > ?)
+        AND (EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id AND s.native_session_id GLOB 'pid:*')
+          OR (a.id LIKE a.tool || '-%' AND EXISTS (
+            SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id
+            WHERE m.sender_id = a.id AND c.workspace IS NOT NULL AND ${joinType} = 'member_joined'
+          )))
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.recipient_id = a.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM messages m WHERE m.sender_id = a.id AND (m.channel_id IS NULL OR ${joinType} IS NOT 'member_joined')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
+          WHERE d.recipient_id = a.id AND (d.wake_required = 1 OR m.channel_id IS NULL)
+        )
+        AND ${durableReferences}
+    `).all(ghostBefore, now)
+    const ghosts = new Set(candidates.map(row => row.id))
+    if (!ghosts.size) return staleCount
+
+    // A shared announcement stays immutable when it records any retained agent or has dependent history.
+    const joins = this.db.query<{ id: string; sender_id: string; members: string; referenced: number }, [string]>(`
+      WITH candidates(id) AS MATERIALIZED (SELECT value FROM json_each(?))
+      SELECT m.id, m.sender_id, json_extract(m.metadata, '$.system_event.joined_agents') AS members,
+        (EXISTS (SELECT 1 FROM messages child WHERE child.reply_to_id = m.id)
+          OR EXISTS (SELECT 1 FROM reply_waits w WHERE w.request_message_id = m.id OR w.reply_id = m.id)
+          OR EXISTS (SELECT 1 FROM message_revisions r WHERE r.message_id = m.id)
+          OR EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.wake_required = 1)
+          ${profileTables.has('message_roles') ? 'OR EXISTS (SELECT 1 FROM message_roles r WHERE r.message_id = m.id)' : ''}
+        ) AS referenced FROM messages m
+      WHERE m.channel_id IS NOT NULL AND ${joinType} = 'member_joined'
+        AND (m.sender_id IN candidates OR EXISTS (
+          SELECT 1 FROM json_each(CASE WHEN json_valid(m.metadata) THEN m.metadata END, '$.system_event.joined_agents') j
+          WHERE j.value IN candidates
+        ))
+    `).all(JSON.stringify([...ghosts])).map(row => {
+      let members: unknown
+      try { members = JSON.parse(row.members) } catch {}
+      const subjects: string[] = Array.isArray(members) && members.every(id => typeof id === 'string') ? members : []
+      return { ...row, subjects }
+    })
+    // If a joint announcement must be retained, its author must also survive. This can protect other joint events.
+    let previousSize: number
+    do {
+      previousSize = ghosts.size
+      for (const row of joins) {
+        if (row.referenced || !row.subjects.length || row.subjects.some(id => !ghosts.has(id))) ghosts.delete(row.sender_id)
+      }
+    } while (ghosts.size !== previousSize)
+    if (!ghosts.size) return staleCount
+
+    const discard = joins.filter(row => !row.referenced && row.subjects.length && row.subjects.every(id => ghosts.has(id)))
+    this.db.query('DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(discard.map(row => row.id)))
+    const ids = JSON.stringify([...ghosts])
+    this.db.query('DELETE FROM deliveries WHERE recipient_id IN (SELECT value FROM json_each(?))').run(ids)
+    const removed = this.db.query('DELETE FROM agents WHERE id IN (SELECT value FROM json_each(?)) RETURNING id').all(ids)
+    return staleCount + removed.length
+  }
+
   runMaintenance(options: {
     now?: number
     attemptRetentionMs?: number
     maxAttemptsPerDelivery?: number
     sessionRetentionMs?: number
     staleAgentRetentionMs?: number
+    ghostAgentRetentionMs?: number
     checkpointWal?: boolean
   } = {}): { prunedAttempts: number; prunedSessions: number; prunedAgents: number } {
     const now = options.now ?? Date.now()
@@ -1845,17 +1983,9 @@ export class TurnBusDB {
       const prunedSessions = this.db.query(`
         DELETE FROM agent_sessions WHERE is_current = 0 AND last_seen_at < ?
       `).run(now - (options.sessionRetentionMs ?? 7 * DAY_MS)).changes
-      const prunedAgents = this.db.query(`
-        DELETE FROM agents AS a WHERE a.tool != 'user' AND a.updated_at < ?
-          AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id)
-          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender_id = a.id OR m.recipient_id = a.id)
-          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient_id = a.id)
-          AND NOT EXISTS (SELECT 1 FROM workspace_rules r WHERE r.handle = a.id)
-          AND NOT EXISTS (SELECT 1 FROM fanouts f WHERE f.sender_id = a.id)
-          AND NOT EXISTS (SELECT 1 FROM reply_waits w WHERE w.caller_agent_id = a.id OR w.expected_replier_id = a.id)
-          AND NOT EXISTS (SELECT 1 FROM message_revisions r WHERE r.editor_id = a.id)
-        RETURNING id
-      `).all(now - (options.staleAgentRetentionMs ?? 30 * DAY_MS)).length
+      const prunedAgents = this.pruneInactiveAgents(
+        now, now - (options.staleAgentRetentionMs ?? 30 * DAY_MS), now - (options.ghostAgentRetentionMs ?? 5 * 60_000)
+      )
       return { prunedAttempts, prunedSessions, prunedAgents }
     }).immediate()
 
@@ -2036,6 +2166,7 @@ export class TurnBusDB {
     const now = params.now ?? Date.now()
     const senderId = normalizeHandle(params.senderId)
     const channelId = normalizeChannelId(params.channelId)
+    validateIdentifierLength(params.clientMessageId, 'clientMessageId')
     this.validateMessageBody(params.body)
 
     const tx = this.db.transaction(() => {
@@ -2209,6 +2340,7 @@ export class TurnBusDB {
     editorId: string
     messageId: string
     newBody: string
+    allowOperatorOverride?: boolean
     now?: number
   }): { messageId: string; revisionId: number; body: string } {
     const editorId = normalizeHandle(params.editorId)
@@ -2219,18 +2351,21 @@ export class TurnBusDB {
       if (!msg) throw new Error(`Unknown message_id: ${params.messageId}`)
       let parsedMeta: Record<string, unknown> = {}
       try {
-        parsedMeta = msg.metadata ? JSON.parse(msg.metadata) : {}
+        const meta = msg.metadata ? JSON.parse(msg.metadata) : null
+        if (meta && typeof meta === 'object' && !Array.isArray(meta)) parsedMeta = meta
       } catch {}
       if (parsedMeta.system_event) {
         throw new Error('System event messages cannot be edited')
       }
-      if (msg.sender_id !== editorId && editorId !== 'user') {
+      if (msg.sender_id !== editorId && params.allowOperatorOverride !== true) {
         throw new Error(`Only the original sender ('${msg.sender_id}') may append a revision`)
       }
 
       const existingRevCount = (
         this.db.query('SELECT COUNT(*) as c FROM message_revisions WHERE message_id = ?').get(msg.id) as { c: number }
       ).c
+      // The first history row is the original message, followed by at most 50 edits.
+      if (existingRevCount > 50) throw new Error('Message revision limit (50) reached')
       if (existingRevCount === 0) {
         this.db.query(`
           INSERT INTO message_revisions (message_id, editor_id, body, created_at)

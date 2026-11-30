@@ -8,6 +8,15 @@ const stateDir = process.env.TURNBUS_STATE_DIR ?? join(homedir(), '.local', 'sha
 const uiTokenPath = join(stateDir, 'ui.token')
 const agentTokenPath = join(stateDir, 'agent.token')
 
+function isLoopbackDaemonUrl(raw) {
+  try {
+    const u = new URL(raw)
+    return (u.protocol === 'http:' || u.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(u.hostname)
+  } catch {
+    return false
+  }
+}
+
 async function readHookStdin() {
   if (process.stdin.isTTY) return {}
   return new Promise(resolve => {
@@ -85,7 +94,8 @@ async function main() {
 
   const useUi = existsSync(uiTokenPath)
   const tokenPath = useUi ? uiTokenPath : agentTokenPath
-  if (!convId || !lsAddress || !csrfToken || !existsSync(tokenPath)) {
+  // The token is only ever read for, and sent to, the local daemon: a redirected TURNBUS_URL must not receive it.
+  if (!isLoopbackDaemonUrl(daemonUrl) || !convId || !lsAddress || !csrfToken || !existsSync(tokenPath)) {
     finish()
     return
   }
@@ -94,6 +104,7 @@ async function main() {
   try {
     const healthRes = await fetch(`${daemonUrl}/api/health`, {
       headers: { Host: host },
+      redirect: 'error',
       signal: AbortSignal.timeout(1200),
     })
     if (!healthRes.ok) {
@@ -119,6 +130,7 @@ async function main() {
   try {
     await fetch(`${daemonUrl}/api/agents/register`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Host: host,
         ...(useUi ? { 'x-turnbus-ui-token': token } : { Authorization: `Bearer ${token}` }),
@@ -134,7 +146,6 @@ async function main() {
         processStartedAt: agyProc?.starttime ?? null,
         lsAddress,
         csrfToken,
-        agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,
         allowRebind: useUi,
         issueSessionToken: false,
       }),

@@ -10,6 +10,16 @@ async function main() {
   const daemonUrl = process.env.TURNBUS_URL ?? 'http://127.0.0.1:8790'
   const stateDir = getDefaultStateDir()
 
+  // Both tokens live next to the daemon; never read or send them to anything that is not a local daemon.
+  try {
+    const u = new URL(daemonUrl)
+    const loopback = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(u.hostname)
+    if (!loopback || (u.protocol !== 'http:' && u.protocol !== 'https:')) throw new Error('not loopback')
+  } catch {
+    console.error(`Error: TURNBUS_URL must be a loopback http(s) URL (got '${daemonUrl}')`)
+    process.exit(1)
+  }
+
   const healthy = await ensureDaemonRunning(daemonUrl)
   if (!healthy) {
     console.error(`Error: turnbus daemon at ${daemonUrl} failed health check (product !== 'turnbus')`)
@@ -66,6 +76,7 @@ async function main() {
         'Content-Type': 'application/json',
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     })
     const data = (await res.json().catch(() => ({}))) as any
@@ -96,7 +107,6 @@ async function main() {
           processStartedAt: agyProc?.starttime ?? null,
           lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
           csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
-          agentApiExe: process.env.ANTIGRAVITY_AGENTAPI_EXE ?? null,
           allowRebind: true,
           issueSessionToken: false,
         },
@@ -380,6 +390,79 @@ async function main() {
     return
   }
 
+  if (cmd === 'status' || cmd === 'statuses') {
+    const agent = args[1]
+    const qs = agent ? `?agent=${encodeURIComponent(agent)}` : ''
+    const res = await api(`/api/agents/status${qs}`, 'GET', undefined, undefined, true)
+    console.log(JSON.stringify(res, null, 2))
+    return
+  }
+
+  if (cmd === 'set-status') {
+    let agentId: string | undefined
+    let emoji: string | undefined
+    let message: string | undefined
+    let clear = false
+    for (let i = 1; i < args.length; i++) {
+      if ((args[i] === '--for' || args[i] === '--agent') && args[i + 1]) agentId = args[++i]
+      else if (args[i] === '--emoji' && args[i + 1] !== undefined) emoji = args[++i]
+      else if ((args[i] === '--message' || args[i] === '--msg') && args[i + 1] !== undefined) message = args[++i]
+      else if (args[i] === '--clear') clear = true
+    }
+    if (!clear && emoji === undefined && message === undefined) {
+      console.error('Usage: turnbus set-status [--for <agent>] [--emoji <emoji>] [--message <text>] [--clear]')
+      process.exit(1)
+    }
+    const caller = agentId ?? inferCaller()
+    const res = await api(
+      '/api/agents/status',
+      'POST',
+      { caller_id: caller, agent_id: agentId, emoji, message, clear },
+      caller,
+      true
+    )
+    console.log(JSON.stringify(res, null, 2))
+    return
+  }
+
+  if (cmd === 'roles') {
+    const channel = args[1]
+    if (!channel) {
+      console.error('Usage: turnbus roles <#channel>')
+      process.exit(1)
+    }
+    const res = await api(`/api/channels/roles?channel=${encodeURIComponent(channel)}`, 'GET', undefined, undefined, true)
+    console.log(JSON.stringify(res, null, 2))
+    return
+  }
+
+  if (cmd === 'set-role') {
+    const channel = args[1]
+    const targetAgent = args[2]
+    const title = args[3]
+    let emoji: string | undefined
+    let clear = false
+    let from = 'user'
+    for (let i = 3; i < args.length; i++) {
+      if (args[i] === '--emoji' && args[i + 1] !== undefined) emoji = args[++i]
+      else if (args[i] === '--clear') clear = true
+      else if (args[i] === '--from' && args[i + 1]) from = args[++i]
+    }
+    if (!channel || !targetAgent || (!clear && (!title || title.startsWith('--')))) {
+      console.error('Usage: turnbus set-role <#channel> <agent_id> <title> [--emoji <emoji>] [--from <caller>] | turnbus set-role <#channel> <agent_id> --clear')
+      process.exit(1)
+    }
+    const res = await api(
+      '/api/channels/role',
+      'POST',
+      { caller_id: from, channel, agent_id: targetAgent, title: clear ? undefined : title, emoji, clear },
+      from,
+      true
+    )
+    console.log(JSON.stringify(res, null, 2))
+    return
+  }
+
   if (cmd === 'pause' || cmd === 'unpause') {
     const res = await api('/api/ui/pause', 'POST', { paused: cmd === 'pause' }, undefined, true)
     console.log(JSON.stringify(res, null, 2))
@@ -390,11 +473,15 @@ async function main() {
 Commands:
   turnbus ui                                                   Print tokenized Web UI URL
   turnbus agents                                               List all registered agents and status
+  turnbus status [agent_id]                                    Query agent status(es)
+  turnbus set-status [--for <id>] [--emoji <e>] [--msg <text>] Set or --clear an agent status
   turnbus rename <old> <new> [--display-name <name>] [--default] Rename agent handle / set display name
   turnbus channels                                             List group channels and their workspace paths as JSON
   turnbus create-channel <#channel> [--desc <text>]            Create a runtime group channel
   turnbus join <#channel> [agent_id] [--wake mention|always]   Add an agent to a channel
   turnbus leave <#channel> [agent_id]                          Remove an agent from a channel
+  turnbus roles <#channel>                                     List per-channel roles
+  turnbus set-role <#channel> <id> <title> [--emoji <e>]       Assign or --clear a channel role
   turnbus send <to> <message> [--wait <sec>]                   Send a direct message
   turnbus fanout <h1,h2,...> <message> [--wait <sec>]          Fan-out message to multiple agents in parallel
   turnbus fanout-status <fanout_id> [--wait <sec>]             Check fan-out status & replies

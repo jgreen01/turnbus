@@ -28,9 +28,12 @@ import { ClaudeChannelNotificationPayload } from './adapters/claude.ts'
 import { AgyCommandRunner } from './adapters/agy.ts'
 import { CodexRpcCaller } from './adapters/codex.ts'
 import { PushDispatcher } from './push-dispatcher.ts'
+import { normalizeDisplayName, ProfileStore } from './profile.ts'
+import { createProfileRoutes } from './profile-routes.ts'
 import {
   hasClaudeChannelServerFlag,
   readProcCmdline,
+  readProcStat,
   RosterManager,
   scanAllLiveClaudeSessions,
 } from './roster.ts'
@@ -116,6 +119,18 @@ async function readJsonBody<T = any>(req: Request, maxBytes = 512 * 1024): Promi
   return (raw ? JSON.parse(raw) : {}) as T
 }
 
+type SessionErrorCode = 'INVALID_SESSION_TOKEN' | 'SESSION_TOKEN_REQUIRED'
+
+const MAX_NATIVE_SESSION_ID_LENGTH = 256
+
+/** Loopback host:port only. Antigravity's language server always listens locally; anything else is an SSRF target. */
+export function isLoopbackHostPort(value: string): boolean {
+  const m = /^(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i.exec(value.trim())
+  if (!m) return false
+  const port = Number(m[2])
+  return port >= 1 && port <= 65535
+}
+
 function resolveChannelTargetAgent(role: string | undefined, callerId: string, bodyAgentId?: string): string {
   return role === 'ui' && bodyAgentId ? bodyAgentId : callerId
 }
@@ -132,6 +147,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     procRoot: options.procRoot,
     isProcessAlive: options.isProcessAlive,
   })
+  const profile = new ProfileStore(db.db)
   const instanceId = randomUUID()
   const events = new EventEmitter()
   events.setMaxListeners(200)
@@ -180,21 +196,33 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     return arr[0] ?? null
   }
 
+  // The handle's current session row even after its lease lapsed: that is where its token hash lives.
+  const latestCurrentSession = (agentId: string): AgentSessionRecord | null =>
+    (db.db
+      .query('SELECT * FROM agent_sessions WHERE agent_id = ? AND is_current = 1 LIMIT 1')
+      .get(agentId.toLowerCase()) as AgentSessionRecord | null) ?? null
+  const handleHasSessionToken = (agentId: string): boolean =>
+    Boolean(latestCurrentSession(agentId)?.session_token_hash)
+
+  // A session token proves identity; the lease only measures liveness. A token therefore stays valid for as long as
+  // its session row is current (a lapsed heartbeat must not lock the owner out) and dies when the row is replaced.
   const verifySessionToken = (rawToken: string): { agentId: string; sessionId: string | null } | null => {
     const tok = rawToken.trim()
     if (!tok) return null
+    const tokenHash = hashSessionToken(tok)
     const mem = sessionTokens.get(tok)
     if (mem) {
-      const cur = db.getCurrentSession(mem.agentId)
-      if (mem.sessionId && (!cur || cur.lease_expires_at <= Date.now())) {
+      const cur = latestCurrentSession(mem.agentId)
+      if (!cur || cur.id !== mem.sessionId || cur.session_token_hash !== tokenHash) {
         sessionTokens.delete(tok)
-        agentSessionTokens.delete(mem.agentId)
+        if (agentSessionTokens.get(mem.agentId) === tok) agentSessionTokens.delete(mem.agentId)
         return null
       }
       return mem
     }
-    const tokenHash = hashSessionToken(tok)
-    const persisted = db.findCurrentSessionByTokenHash(tokenHash)
+    const persisted = db.db
+      .query('SELECT * FROM agent_sessions WHERE session_token_hash = ? AND is_current = 1 LIMIT 1')
+      .get(tokenHash) as AgentSessionRecord | null
     if (persisted) {
       const entry = { agentId: persisted.agent_id, sessionId: persisted.id }
       sessionTokens.set(tok, entry)
@@ -204,19 +232,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     return null
   }
 
-  const hasActiveBoundSession = (agentId: string): boolean => {
-    const target = agentId.toLowerCase()
-    const cur = db.getCurrentSession(target)
-    if (roster.isSessionActive(cur)) {
-      return true
-    }
-    const tok = agentSessionTokens.get(target)
-    if (tok) {
-      sessionTokens.delete(tok)
-      agentSessionTokens.delete(target)
-    }
-    return false
-  }
+  // Pure check. It used to drop the handle's in-memory token as a side effect, which destroyed tokens that were
+  // about to be verified (WebSocket auth checks this first).
+  const hasActiveBoundSession = (agentId: string): boolean =>
+    roster.isSessionActive(db.getCurrentSession(agentId.toLowerCase()))
 
   const matchesHandleSessionToken = (agentId: string, providedToken: string | undefined): boolean => {
     if (!providedToken) return false
@@ -228,7 +247,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     req: Request,
     bodyCallerId?: string,
     role?: string
-  ): { ok: boolean; callerId: string; error?: string } => {
+  ): { ok: boolean; callerId: string; error?: string; code?: SessionErrorCode } => {
     if (role === 'ui') {
       const explicitFor = (req.headers.get('x-turnbus-caller') || bodyCallerId || 'user').trim().toLowerCase()
       return { ok: true, callerId: explicitFor || 'user' }
@@ -237,7 +256,12 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     if (sessTok) {
       const bound = verifySessionToken(sessTok)
       if (!bound) {
-        return { ok: false, callerId: '', error: 'Invalid or expired x-turnbus-session-token' }
+        return {
+          ok: false,
+          callerId: '',
+          error: 'Invalid or expired x-turnbus-session-token',
+          code: 'INVALID_SESSION_TOKEN',
+        }
       }
       const claimed = (req.headers.get('x-turnbus-caller') || bodyCallerId || '').trim().toLowerCase()
       if (claimed && claimed !== bound.agentId) {
@@ -251,11 +275,16 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     }
     const callerId = (req.headers.get('x-turnbus-caller') || bodyCallerId || '').trim().toLowerCase()
     if (!callerId) return { ok: false, callerId: '', error: 'Missing caller_id' }
-    if (hasActiveBoundSession(callerId)) {
+    // The operator never has a session, so without this every agent token could speak, edit, and read as the human.
+    if (callerId === 'user') {
+      return { ok: false, callerId: '', error: "Only the UI token may act as 'user'" }
+    }
+    if (hasActiveBoundSession(callerId) || handleHasSessionToken(callerId)) {
       return {
         ok: false,
         callerId: '',
-        error: `Agent '${callerId}' has an active bound session and requires x-turnbus-session-token`,
+        error: `Agent '${callerId}' is protected by a session token and requires x-turnbus-session-token`,
+        code: 'SESSION_TOKEN_REQUIRED',
       }
     }
     return { ok: true, callerId }
@@ -450,6 +479,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
   function buildAgentRosterSummary() {
     const now = Date.now()
+    const statuses = profile.listStatuses()
     return db.listAgents().map(a => {
       const sess = db.getCurrentSession(a.id)
       const isBound = Boolean(sess && sess.lease_expires_at > now)
@@ -487,6 +517,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         heldCount: unread.held,
         unknownCount: unread.unknown,
         lastSeenAt: sess?.last_seen_at ?? null,
+        status: statuses.get(a.id) ?? null,
       }
     })
   }
@@ -593,6 +624,8 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
   type RouteHandler = (req: Request, url: URL, authRes: AuthResult) => Promise<Response> | Response
 
   const routes: Record<string, RouteHandler> = {
+    ...createProfileRoutes({ db, profile, readJsonBody, resolveCallerIdentity, notifyUiStateChanged }),
+
     'POST /api/agents/register': async (req, _url, authRes) => {
       const body = await readJsonBody<{
         tool: ToolType
@@ -616,6 +649,17 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       if (body.tool === 'user' && authRes.role !== 'ui') {
         return Response.json({ error: "Only UI token may act as 'user'" }, { status: 403 })
       }
+      // An empty string means "not provided" (an unset-but-exported environment variable), not an identity.
+      if (body.nativeSessionId != null && String(body.nativeSessionId) !== '') {
+        const nativeId = String(body.nativeSessionId)
+        // A leading '-' would be parsed as a flag once the id reaches a platform CLI's argv.
+        if (nativeId.length > MAX_NATIVE_SESSION_ID_LENGTH || nativeId.startsWith('-')) {
+          return Response.json({ error: 'Invalid nativeSessionId' }, { status: 400 })
+        }
+      }
+      if (body.lsAddress && !isLoopbackHostPort(String(body.lsAddress))) {
+        return Response.json({ error: 'lsAddress must be a loopback host:port' }, { status: 400 })
+      }
 
       const rawPid = typeof body.pid === 'number' && Number.isFinite(body.pid) ? body.pid : null
       const rawProcStart = body.processStartedAt ? String(body.processStartedAt) : null
@@ -624,7 +668,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           ? { pid: rawPid, processStartedAt: rawProcStart }
           : null
 
-      let effectiveInputNativeId = body.nativeSessionId ?? null
+      let effectiveInputNativeId = body.nativeSessionId || null
       let effectiveEndpointKey = body.endpointKey ?? null
       let effectiveWorkspaceCwd = body.workspaceCwd ?? null
       let effectiveNativeStatus = body.nativeStatus ?? 'online'
@@ -673,16 +717,23 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         }
       }
 
-      const resolved = roster.resolveAgentIdentity({
+      const cleanRegisterDisplayName =
+        body.displayName === undefined || body.displayName === null || String(body.displayName).trim() === ''
+          ? undefined
+          : normalizeDisplayName(body.displayName)
+      const identityParams = {
         tool: body.tool,
         workspaceCwd: effectiveWorkspaceCwd,
         explicitAgentId: body.explicitAgentId,
-        displayName: body.displayName,
+        displayName: cleanRegisterDisplayName,
         nativeSessionId: effectiveInputNativeId,
         pid: verifiedPidClaim?.pid ?? null,
         processStartedAt: verifiedPidClaim?.processStartedAt ?? null,
         setWorkspaceDefault: body.setWorkspaceDefault,
-      })
+      }
+      // Work out which handle this registration targets without writing anything: a request that fails the
+      // authorization gates below must not be able to rename, move, or retarget workspace defaults of that handle.
+      let resolved = roster.resolveAgentIdentity({ ...identityParams, dryRun: true })
 
       const existingAgyCreds = body.tool === 'agy' ? roster.getPrivateAgyCredentials(resolved.agentId) : null
       const currentBoundSess = db.getCurrentSession(resolved.agentId)
@@ -691,7 +742,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const hasMatchingHandleToken =
         authRes.role === 'ui' || matchesHandleSessionToken(resolved.agentId, providedHeaderTok)
 
+      // Hook refreshes run with the UI token; an agent token must present the handle's own session token instead.
       const isSameNativeHookUpdate = Boolean(
+        authRes.role === 'ui' &&
         body.issueSessionToken === false &&
         effectiveInputNativeId &&
         currentBoundSess?.native_session_id === effectiveInputNativeId
@@ -704,7 +757,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         !isSameNativeHookUpdate
       ) {
         return Response.json(
-          { error: `Attaching to or rebinding live handle '${resolved.agentId}' requires its x-turnbus-session-token or UI role` },
+          {
+            error: `Attaching to or rebinding live handle '${resolved.agentId}' requires its x-turnbus-session-token or UI role`,
+            code: 'SESSION_TOKEN_REQUIRED',
+          },
           { status: 403 }
         )
       }
@@ -718,7 +774,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         !hasMatchingHandleToken
       ) {
         return Response.json(
-          { error: `Rebinding active handle '${resolved.agentId}' requires its x-turnbus-session-token or UI role` },
+          {
+            error: `Rebinding active handle '${resolved.agentId}' requires its x-turnbus-session-token or UI role`,
+            code: 'SESSION_TOKEN_REQUIRED',
+          },
           { status: 403 }
         )
       }
@@ -737,7 +796,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         !effectiveInputNativeId.startsWith('pid:') &&
         currentBoundSess?.native_session_id.startsWith('pid:') &&
         (hasMatchingHandleToken ||
+          // A pid/start pair is readable by anyone from /proc, so it can only stand in for a token that was never issued.
           (verifiedPidClaim &&
+            !currentBoundSess?.session_token_hash &&
             currentBoundSess?.pid === verifiedPidClaim.pid &&
             String(currentBoundSess?.process_started_at ?? '') === verifiedPidClaim.processStartedAt))
       )
@@ -764,6 +825,16 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           )
         }
       }
+
+      // Every authorization gate has passed: only now may resolution write agents and workspace rules.
+      const committed = roster.resolveAgentIdentity(identityParams)
+      if (committed.agentId !== resolved.agentId) {
+        return Response.json(
+          { error: `Handle resolution changed during registration ('${resolved.agentId}' -> '${committed.agentId}'); retry` },
+          { status: 409 }
+        )
+      }
+      resolved = committed
 
       const deadProcessReclaim = Boolean(currentBoundSess && !isHandleBound)
       const effectiveAllowRebind =
@@ -823,13 +894,27 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           conversationId: effectiveNativeSessionId,
           lsAddress: body.lsAddress,
           csrfToken: body.csrfToken,
-          agentApiExe: body.agentApiExe ?? undefined,
+          // agentApiExe is deliberately not taken from the request: the daemon executes it.
           updatedAt: Date.now(),
         })
       }
 
       let returnedSessionToken: string | null = null
-      if (bindOk) {
+      const sessionAfterBind = bindOk ? db.getCurrentSession(resolved.agentId) : null
+      if (bindOk && !sessionAfterBind) {
+        // Nothing to bind a token to. A dead or expired session left behind would keep demanding its old token
+        // from this (legitimately reclaiming) caller, so release it.
+        const stale = latestCurrentSession(resolved.agentId)
+        if (stale && !roster.isSessionActive(stale)) {
+          db.db.query('UPDATE agent_sessions SET is_current = 0 WHERE id = ?').run(stale.id)
+          const staleTok = agentSessionTokens.get(resolved.agentId)
+          if (staleTok) {
+            sessionTokens.delete(staleTok)
+            agentSessionTokens.delete(resolved.agentId)
+          }
+        }
+      }
+      if (bindOk && sessionAfterBind) {
         const prevTok = agentSessionTokens.get(resolved.agentId)
         const preservePrevTok = Boolean(prevTok && (!bindResult?.rebound || isProvisionalPidUpgrade))
         if (body.issueSessionToken === false) {
@@ -919,19 +1004,41 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id ?? body.old_handle, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const targetOld = (body.old_handle || callerCheck.callerId).trim().toLowerCase()
       if (authRes.role !== 'ui' && callerCheck.callerId !== targetOld) {
         return Response.json({ error: `Agent '${callerCheck.callerId}' may only rename its own handle` }, { status: 403 })
       }
+      if (body.aliases !== undefined) {
+        if (!Array.isArray(body.aliases) || body.aliases.length > 16) {
+          return Response.json({ error: 'aliases must be an array of at most 16 handles' }, { status: 400 })
+        }
+        const selfIds = new Set([targetOld, (body.new_handle ?? '').trim().toLowerCase()])
+        for (const raw of body.aliases) {
+          const alias = String(raw ?? '').trim().toLowerCase().replace(/^@+/, '')
+          if (!alias || alias === 'user' || (!selfIds.has(alias) && db.getAgent(alias))) {
+            return Response.json({ error: `Alias '${String(raw)}' is reserved or belongs to another agent` }, { status: 400 })
+          }
+          const owner = db
+            .listAgents()
+            .find(a => a.id !== targetOld && (JSON.parse(a.aliases || '[]') as string[]).includes(alias))
+          if (owner) {
+            return Response.json({ error: `Alias '${alias}' already belongs to '${owner.id}'` }, { status: 400 })
+          }
+        }
+      }
+      const cleanDisplayName = body.display_name === undefined || body.display_name === null ? undefined : normalizeDisplayName(body.display_name)
+      // The rename deletes the old agent row, which cascades away status and roles: carry them across.
+      const profileBefore = body.new_handle ? profile.snapshotAgent(targetOld) : null
       const updated = db.renameAgent({
         oldId: targetOld,
         newId: body.new_handle,
-        displayName: body.display_name,
+        displayName: cleanDisplayName,
         aliases: body.aliases,
         setWorkspaceDefault: body.set_workspace_default,
       })
+      if (profileBefore && updated.id !== targetOld) profile.restoreAgent(profileBefore, targetOld, updated.id)
       if (body.new_handle && updated.id !== targetOld) {
         const tok = agentSessionTokens.get(targetOld)
         if (tok) {
@@ -978,7 +1085,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const senderId = callerCheck.callerId
       if (senderId === 'user' && authRes.role !== 'ui') {
@@ -1079,7 +1186,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const senderId = callerCheck.callerId
       if (!Array.isArray(body.to) || body.to.length === 0) {
@@ -1144,7 +1251,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const callerId = callerCheck.callerId
       const waitSeconds = Math.max(0, Math.min(Number(body.wait_seconds ?? 0), 110))
@@ -1184,6 +1291,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
       if (items.length > 0 && body.auto_ack) notifyUiStateChanged()
 
+      const inboxRoles = profile.getMessageRoles(items.map(i => i.message.id))
       return Response.json({
         ok: true,
         recipient: callerId,
@@ -1191,6 +1299,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           seq: message.seq,
           message_id: message.id,
           from: message.sender_id,
+          sender_role: inboxRoles.get(message.id) ?? null,
           to: message.recipient_id,
           channel_id: message.channel_id,
           fanout_id: message.fanout_id,
@@ -1207,7 +1316,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ caller_id?: string; ids: string[]; ack_source?: string }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const count = db.ackMessages(
         callerCheck.callerId,
@@ -1227,7 +1336,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const requested = body.agent_id?.trim().toLowerCase()
       if (authRes.role !== 'ui' && requested && requested !== callerCheck.callerId) {
@@ -1249,7 +1358,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       if (!rawId) return Response.json({ error: 'Missing id' }, { status: 400 })
       const callerCheck = resolveCallerIdentity(req, url.searchParams.get('caller_id') ?? undefined, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const msg = db.db.query('SELECT * FROM messages WHERE id = ?').get(rawId) as MessageRecord | null
       if (!msg) return Response.json({ error: `Unknown message_id: ${rawId}` }, { status: 404 })
@@ -1274,12 +1383,13 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ caller_id?: string; message_id: string; text: string }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const rev = db.addMessageRevision({
         editorId: callerCheck.callerId,
         messageId: body.message_id,
         newBody: body.text,
+        allowOperatorOverride: authRes.role === 'ui',
       })
       notifyUiStateChanged()
       return Response.json({ ok: true, ...rev })
@@ -1300,7 +1410,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const initialMembers: Array<{ agentId: string; wakeMode?: WakeMode }> = [
         {
@@ -1315,6 +1425,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         id: body.channel,
         description: body.description,
         members: initialMembers,
+        allowModifyExisting: authRes.role === 'ui',
       })
       notifyUiStateChanged()
       return Response.json({ ok: true, channel: chan })
@@ -1324,7 +1435,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ caller_id?: string; channel: string; agent_id?: string; wake_mode?: WakeMode }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const targetAgent = resolveChannelTargetAgent(authRes.role, callerCheck.callerId, body.agent_id)
       const joined = db.joinChannel(body.channel, targetAgent, body.wake_mode)
@@ -1336,10 +1447,11 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ caller_id?: string; channel: string; agent_id?: string }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const targetAgent = resolveChannelTargetAgent(authRes.role, callerCheck.callerId, body.agent_id)
       const left = db.leaveChannel(body.channel, targetAgent)
+      if (left) profile.clearRole(normalizeChannelId(body.channel), targetAgent)
       notifyUiStateChanged()
       return Response.json({ ok: true, removed: left })
     },
@@ -1348,7 +1460,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ caller_id?: string; channel: string; agent_id?: string; wake_mode: WakeMode }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const targetAgent = resolveChannelTargetAgent(authRes.role, callerCheck.callerId, body.agent_id)
       db.setChannelWakeMode(body.channel, targetAgent, body.wake_mode)
@@ -1360,7 +1472,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const body = await readJsonBody<{ caller_id?: string; channel: string; archived?: boolean }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const chanId = normalizeChannelId(body.channel)
       if (chanId === '#general' && authRes.role !== 'ui') {
@@ -1403,7 +1515,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const senderId = callerCheck.callerId
       if (senderId === 'user' && authRes.role !== 'ui') {
@@ -1418,6 +1530,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         clientMessageId: body.client_message_id,
         allowMentionAll: authRes.role === 'ui',
       })
+      const senderRole = res.deduplicated ? null : profile.snapshotMessageRole(res.message.id, res.message.channel_id!, senderId)
 
       for (const d of res.deliveries) {
         events.emit(`inbox:${d.recipient_id}`)
@@ -1431,6 +1544,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         ok: true,
         message_id: res.message.id,
         channel: res.message.channel_id,
+        sender_role: senderRole,
         mentions: res.mentions,
         deliveries: res.deliveries.map(d => ({
           recipient_id: d.recipient_id,
@@ -1451,7 +1565,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }>(req)
       const callerCheck = resolveCallerIdentity(req, body.caller_id, authRes.role)
       if (!callerCheck.ok) {
-        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+        return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const messages = db.readChannelHistory({
         callerId: callerCheck.callerId,
@@ -1461,7 +1575,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         beforeSeq: body.before_seq,
         ackReturnedForCaller: body.ack_returned !== false,
       })
-      return Response.json({ ok: true, channel: body.channel, messages })
+      return Response.json({ ok: true, channel: body.channel, messages: profile.withSenderRoles(messages) })
     },
 
     'GET /api/ui/state': (_req, url, authRes) => {
@@ -1477,16 +1591,18 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const agents = buildAgentRosterSummary()
       const chans = db.listChannels(false)
       const page = db.getRecentMessages(limit, beforeSeq)
+      const uiRoles = profile.getMessageRoles(page.messages.map(m => m.id))
       const enrichedMsgs = page.messages.map(m => {
         const delivs = db.db
           .query('SELECT recipient_id, status, last_error FROM deliveries WHERE message_id = ?')
           .all(m.id)
-        return { ...m, deliveries: delivs }
+        return { ...m, deliveries: delivs, sender_role: uiRoles.get(m.id) ?? null }
       })
       return Response.json({
         paused: dispatcher.paused,
         agents,
         channels: chans,
+        channelRoles: profile.listAllRoles(),
         messages: enrichedMsgs,
         hasMoreMessages: page.hasMore,
         stuckDeliveries: db.getStuckDeliveries(),
@@ -1517,7 +1633,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       authRes.role
     )
     if (!callerCheck.ok) {
-      return Response.json({ error: callerCheck.error ?? 'Invalid caller identity' }, { status: 403 })
+      return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
     }
     const callerId = callerCheck.callerId
     const initialSnap = db.getFanoutStatus({ fanoutId, callerId, autoAck: false })
@@ -1598,6 +1714,20 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
+            'Content-Security-Policy': [
+              "default-src 'self'",
+              "script-src 'self' 'unsafe-inline'",
+              "style-src 'self' 'unsafe-inline'",
+              "img-src 'self' data:",
+              `connect-src 'self' ws://${req.headers.get('host')}`,
+              "frame-ancestors 'none'",
+              "base-uri 'none'",
+              "form-action 'none'",
+              "object-src 'none'",
+            ].join('; '),
+            'X-Frame-Options': 'DENY',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
           },
         })
       }
@@ -1672,8 +1802,8 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
               return
             }
             agentId = bound.agentId
-          } else if (isBound) {
-            ws.close(1008, `Session token required for bound agent '${agentId}'`)
+          } else if (isBound || (agentId && handleHasSessionToken(agentId))) {
+            ws.close(1008, `Session token required for agent '${agentId}'`)
             return
           }
           if (!agentId || agentId === 'user') {
@@ -1689,6 +1819,12 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
             if (liveCmdline !== null) {
               wsChannelCapable = hasClaudeChannelServerFlag(liveCmdline, 'turnbus')
             }
+          }
+          // Re-authenticating as a different handle must not leave this socket registered under the old one.
+          if (ws.data.role === 'adapter' && ws.data.agentId && ws.data.agentId !== agentId) {
+            const oldSet = adapterSockets.get(ws.data.agentId)
+            oldSet?.delete(ws)
+            if (oldSet && oldSet.size === 0) adapterSockets.delete(ws.data.agentId)
           }
           const priorSockets = Array.from(adapterSockets.get(agentId) ?? [])
           const hadAdapter = priorSockets.length > 0
@@ -1780,19 +1916,23 @@ if (import.meta.main) {
   const lockPath = join(stateDir, 'daemon.lock')
   if (existsSync(lockPath)) {
     try {
-      const oldPid = Number(readFileSync(lockPath, 'utf-8').trim())
+      // "<pid>:<starttime>" — the start time tells a live daemon apart from an unrelated process that reused the pid.
+      const [rawPid, recordedStart] = readFileSync(lockPath, 'utf-8').trim().split(':')
+      const oldPid = Number(rawPid)
       if (oldPid > 1 && oldPid !== process.pid) {
         process.kill(oldPid, 0)
-        console.error(`[turnbus] daemon already running (pid=${oldPid})`)
-        process.exit(0)
+        const liveStart = readProcStat(oldPid)?.starttime ?? null
+        if (!recordedStart || !liveStart || liveStart === recordedStart) {
+          console.error(`[turnbus] daemon already running (pid=${oldPid})`)
+          process.exit(0)
+        }
       }
-    } catch {
-      try {
-        unlinkSync(lockPath)
-      } catch {}
-    }
+    } catch {}
+    try {
+      unlinkSync(lockPath)
+    } catch {}
   }
-  writeFileSync(lockPath, `${process.pid}\n`, { mode: 0o600 })
+  writeFileSync(lockPath, `${process.pid}:${readProcStat(process.pid)?.starttime ?? ''}\n`, { mode: 0o600 })
 
   const daemon = startTurnBusDaemon()
   console.error(`[turnbus] daemon listening on http://127.0.0.1:${daemon.port} (instance=${daemon.instanceId})`)
