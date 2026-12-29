@@ -29,6 +29,7 @@ import { AgyCommandRunner } from './adapters/agy.ts'
 import { CodexRpcCaller } from './adapters/codex.ts'
 import { PushDispatcher } from './push-dispatcher.ts'
 import { normalizeDisplayName, ProfileStore } from './profile.ts'
+import { RegistrationDiagnostics } from './registration-diagnostics.ts'
 import { createProfileRoutes } from './profile-routes.ts'
 import {
   hasClaudeChannelServerFlag,
@@ -58,6 +59,8 @@ export interface DaemonOptions {
   agyRunner?: AgyCommandRunner
   procRoot?: string
   isProcessAlive?: (pid: number, processStartedAt: string) => boolean
+  /** Test seam: whether `pid` descends from the live process (ancestorPid, ancestorStart). */
+  isDescendantProcess?: (pid: number, ancestorPid: number, ancestorStart: string) => boolean
   reconcileIntervalMs?: number
   /** How often retention/WAL maintenance runs inside the reconcile loop (default 10 minutes). */
   maintenanceIntervalMs?: number
@@ -148,6 +151,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     isProcessAlive: options.isProcessAlive,
   })
   const profile = new ProfileStore(db.db)
+  const registrationDiagnostics = new RegistrationDiagnostics(db.db)
   const instanceId = randomUUID()
   const events = new EventEmitter()
   events.setMaxListeners(200)
@@ -234,6 +238,31 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
   // Pure check. It used to drop the handle's in-memory token as a side effect, which destroyed tokens that were
   // about to be verified (WebSocket auth checks this first).
+  const isDescendantProcess =
+    options.isDescendantProcess ??
+    ((pid: number, ancestorPid: number, ancestorStart: string): boolean => {
+      let cur = pid
+      for (let depth = 0; depth < 32; depth++) {
+        const stat = readProcStat(cur, options.procRoot)
+        if (!stat || stat.ppid <= 1) return false
+        if (stat.ppid === ancestorPid) return String(readProcStat(ancestorPid, options.procRoot)?.starttime) === ancestorStart
+        cur = stat.ppid
+      }
+      return false
+    })
+
+  const readMcpClaim = (
+    sess: import('./db.ts').AgentSessionRecord | null | undefined
+  ): { pid: number; startedAt: string } | null => {
+    if (!sess) return null
+    try {
+      const mcp = (JSON.parse(sess.capabilities || '{}') as { mcp?: { pid?: unknown; startedAt?: unknown } }).mcp
+      return typeof mcp?.pid === 'number' && typeof mcp.startedAt === 'string' ? { pid: mcp.pid, startedAt: mcp.startedAt } : null
+    } catch {
+      return null
+    }
+  }
+
   const hasActiveBoundSession = (agentId: string): boolean =>
     roster.isSessionActive(db.getCurrentSession(agentId.toLowerCase()))
 
@@ -355,6 +384,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     maxWakesPerMinute: options.maxWakesPerMinute,
     maxAgentReplyDepth: options.maxAgentReplyDepth,
     hasLiveConnection: agentId => Boolean(getActiveAdapterSocket(agentId)),
+    onHoldTransition: (deliveryId, recipientId, reason) => {
+      console.info(`[turnbus] delivery ${deliveryId} held for ${recipientId}: ${reason}`)
+    },
     onDeliveryStateChange: (_deliveryId, _messageId, recipientId) => {
       events.emit(`inbox:${recipientId}`)
       notifyUiStateChanged()
@@ -378,7 +410,9 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     if (now - lastMaintenanceAt < maintenanceIntervalMs) return
     lastMaintenanceAt = now
     try {
-      db.runMaintenance({ checkpointWal: true })
+      const { prunedAgents, droppedDeliveries } = db.runMaintenance({ checkpointWal: true })
+      if (droppedDeliveries) console.log(`[turnbus] maintenance cleared ${droppedDeliveries} undelivered copies for retired handles`)
+      if (prunedAgents) console.log(`[turnbus] maintenance removed ${prunedAgents} inactive agent handle(s)`)
     } catch (err: any) {
       console.error(`[turnbus] maintenance failed: ${err?.message ?? err}`)
     }
@@ -477,13 +511,18 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
   const reconcileTimer = reconcileIntervalMs > 0 ? setInterval(runReconciliation, reconcileIntervalMs) : null
   if (reconcileIntervalMs > 0) void runReconciliation()
 
-  function buildAgentRosterSummary() {
+  const bindingRevision = (session: AgentSessionRecord): string =>
+    `${session.id}:${session.generation}:${session.connection_epoch ?? ''}`
+
+  function buildAgentRosterSummary(includeRecovery = false) {
     const now = Date.now()
     const statuses = profile.listStatuses()
-    return db.listAgents().map(a => {
+    const retired = db.retiredHandles(now)
+    return db.listAgents().filter(a => !retired.has(a.id)).map(a => {
       const sess = db.getCurrentSession(a.id)
       const isBound = Boolean(sess && sess.lease_expires_at > now)
       const wsConnected = Boolean(getActiveAdapterSocket(a.id))
+      const recoverable = includeRecovery && !wsConnected ? sess ?? latestCurrentSession(a.id) : null
       let pushCapability = 'none'
       if (a.tool === 'claude') {
         const capObj = sess ? JSON.parse(sess.capabilities || '{}') : {}
@@ -509,6 +548,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         aliases: parsedAliases,
         bound: isBound,
         connected: wsConnected,
+        ...(recoverable?.session_token_hash ? { bindingRevision: bindingRevision(recoverable) } : {}),
         nativeSessionId: sess?.native_session_id ?? null,
         nativeStatus: isBound ? sess!.native_status : 'offline',
         pushCapability,
@@ -629,6 +669,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
     'POST /api/agents/register': async (req, _url, authRes) => {
       const body = await readJsonBody<{
         tool: ToolType
+        registrationTrigger?: unknown
         workspaceCwd?: string | null
         explicitAgentId?: string | null
         displayName?: string | null
@@ -637,6 +678,8 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         endpointKey?: string | null
         pid?: number | null
         processStartedAt?: string | null
+        mcpPid?: number | null
+        mcpProcessStartedAt?: string | null
         nativeStatus?: string
         channelCapable?: boolean
         lsAddress?: string | null
@@ -666,6 +709,16 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const verifiedPidClaim =
         rawPid && rawProcStart && roster.isProcessAlive(rawPid, rawProcStart)
           ? { pid: rawPid, processStartedAt: rawProcStart }
+          : null
+
+      // The MCP child process that holds a handle's session token. When it has verifiably exited, an in-place
+      // reconnect of the same native session (the host process is still alive) is that session continuing, not a
+      // takeover, so it may re-attach and receive a fresh token. A token holder that is still alive blocks this.
+      const rawMcpPid = typeof body.mcpPid === 'number' && Number.isFinite(body.mcpPid) ? body.mcpPid : null
+      const rawMcpStart = body.mcpProcessStartedAt ? String(body.mcpProcessStartedAt) : null
+      const verifiedMcpClaim =
+        rawMcpPid && rawMcpStart && roster.isProcessAlive(rawMcpPid, rawMcpStart)
+          ? { pid: rawMcpPid, startedAt: rawMcpStart }
           : null
 
       let effectiveInputNativeId = body.nativeSessionId || null
@@ -750,10 +803,33 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         currentBoundSess?.native_session_id === effectiveInputNativeId
       )
 
+      const previousMcp = readMcpClaim(currentBoundSess)
+      const tokenHolderGone = Boolean(
+        verifiedMcpClaim &&
+        verifiedPidClaim &&
+        // There must be a recorded holder and it must have exited. A session without that record cannot be
+        // re-attached this way: it needs its token or an operator Release.
+        previousMcp &&
+        previousMcp.pid !== verifiedMcpClaim.pid &&
+        !roster.isProcessAlive(previousMcp.pid, previousMcp.startedAt) &&
+        currentBoundSess &&
+        // The session's own host process (Claude, Antigravity) is the one still running ...
+        currentBoundSess.pid === verifiedPidClaim.pid &&
+        String(currentBoundSess.process_started_at ?? '') === verifiedPidClaim.processStartedAt &&
+        // ... and it is the same conversation, or a pid-bound session being upgraded to its real id ...
+        (!effectiveInputNativeId ||
+          currentBoundSess.native_session_id === effectiveInputNativeId ||
+          currentBoundSess.native_session_id.startsWith('pid:')) &&
+        // ... and the replacement MCP child actually descends from that host, so a bystander process that merely
+        // copied the readable pid/start values does not qualify.
+        isDescendantProcess(verifiedMcpClaim.pid, verifiedPidClaim.pid, verifiedPidClaim.processStartedAt)
+      )
+      const mayReattach = hasMatchingHandleToken || tokenHolderGone
+
       if (
         isHandleBound &&
         currentBoundSess?.session_token_hash !== null &&
-        !hasMatchingHandleToken &&
+        !mayReattach &&
         !isSameNativeHookUpdate
       ) {
         return Response.json(
@@ -771,7 +847,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         effectiveInputNativeId &&
         currentBoundSess?.native_session_id &&
         effectiveInputNativeId !== currentBoundSess.native_session_id &&
-        !hasMatchingHandleToken
+        !mayReattach
       ) {
         return Response.json(
           {
@@ -795,7 +871,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         effectiveInputNativeId &&
         !effectiveInputNativeId.startsWith('pid:') &&
         currentBoundSess?.native_session_id.startsWith('pid:') &&
-        (hasMatchingHandleToken ||
+        (mayReattach ||
           // A pid/start pair is readable by anyone from /proc, so it can only stand in for a token that was never issued.
           (verifiedPidClaim &&
             !currentBoundSess?.session_token_hash &&
@@ -839,7 +915,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const deadProcessReclaim = Boolean(currentBoundSess && !isHandleBound)
       const effectiveAllowRebind =
         deadProcessReclaim ||
-        (Boolean(body.allowRebind || isProvisionalPidUpgrade) && (!isHandleBound || hasMatchingHandleToken))
+        (Boolean(body.allowRebind || isProvisionalPidUpgrade) && (!isHandleBound || mayReattach))
 
       let bindResult = null
       if (effectiveNativeSessionId) {
@@ -852,6 +928,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           processStartedAt: verifiedPidClaim?.processStartedAt ?? (body.tool === 'agy' ? null : rawProcStart),
           nativeStatus: effectiveNativeStatus,
           capabilities: {
+            ...(verifiedMcpClaim ? { mcp: verifiedMcpClaim } : {}),
             push:
               body.tool === 'claude'
                 ? effectiveChannelCapable
@@ -901,6 +978,13 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
 
       let returnedSessionToken: string | null = null
       const sessionAfterBind = bindOk ? db.getCurrentSession(resolved.agentId) : null
+      if (body.tool === 'codex' && verifiedPidClaim && sessionAfterBind && sessionAfterBind.id !== currentBoundSess?.id) {
+        try {
+          registrationDiagnostics.recordProvisionalCodexSession(sessionAfterBind, body.registrationTrigger)
+        } catch {
+          console.error('[turnbus] could not record provisional Codex registration')
+        }
+      }
       if (bindOk && !sessionAfterBind) {
         // Nothing to bind a token to. A dead or expired session left behind would keep demanding its old token
         // from this (legitimately reclaiming) caller, so release it.
@@ -1030,15 +1114,18 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }
       const cleanDisplayName = body.display_name === undefined || body.display_name === null ? undefined : normalizeDisplayName(body.display_name)
       // The rename deletes the old agent row, which cascades away status and roles: carry them across.
-      const profileBefore = body.new_handle ? profile.snapshotAgent(targetOld) : null
-      const updated = db.renameAgent({
-        oldId: targetOld,
-        newId: body.new_handle,
-        displayName: cleanDisplayName,
-        aliases: body.aliases,
-        setWorkspaceDefault: body.set_workspace_default,
-      })
-      if (profileBefore && updated.id !== targetOld) profile.restoreAgent(profileBefore, targetOld, updated.id)
+      const updated = db.db.transaction(() => {
+        const profileBefore = body.new_handle ? profile.snapshotAgent(targetOld) : null
+        const renamed = db.renameAgent({
+          oldId: targetOld,
+          newId: body.new_handle,
+          displayName: cleanDisplayName,
+          aliases: body.aliases,
+          setWorkspaceDefault: body.set_workspace_default,
+        })
+        if (profileBefore && renamed.id !== targetOld) profile.restoreAgent(profileBefore, targetOld, renamed.id)
+        return renamed
+      }).immediate()
       if (body.new_handle && updated.id !== targetOld) {
         const tok = agentSessionTokens.get(targetOld)
         if (tok) {
@@ -1156,8 +1243,27 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       }
 
       const latestDeliv = db.db
-        .query('SELECT status, last_error FROM deliveries WHERE id = ?')
-        .get(sent.delivery.id) as { status: string; last_error: string | null } | null
+        .query('SELECT status, hold_reason, last_error FROM deliveries WHERE id = ?')
+        .get(sent.delivery.id) as { status: string; hold_reason: string | null; last_error: string | null } | null
+
+      const deliveryStatus = latestDeliv?.status ?? sent.delivery.status
+      let holdReason: string | null = latestDeliv?.hold_reason ?? null
+      let held = holdReason !== null
+      let deliveryNotice: string | null = held
+        ? latestDeliv?.last_error || `Delivery held (${holdReason ?? 'held'}); message is queued in '${recipientId}'s durable inbox.`
+        : null
+
+      if (!held && body.wake !== false && !sent.matchedWaitId && (deliveryStatus === 'queued' || deliveryStatus === 'pushing')) {
+        const targetAgent = db.getAgent(recipientId)
+        if (targetAgent?.tool === 'codex') {
+          const curSess = db.getCurrentSession(recipientId)
+          if (!curSess || !curSess.native_session_id || curSess.native_session_id.startsWith('pid:')) {
+            held = true
+            holdReason = 'codex_unbound'
+            deliveryNotice = `Codex agent '${recipientId}' has no bound loaded thread yet (codex_unbound); message is held in its durable inbox until bound or polled.`
+          }
+        }
+      }
 
       return Response.json({
         ok: true,
@@ -1166,7 +1272,10 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         client_message_id: sent.message.client_message_id,
         from: senderId,
         to: recipientId,
-        delivery_status: latestDeliv?.status ?? sent.delivery.status,
+        delivery_status: deliveryStatus,
+        held,
+        hold_reason: holdReason,
+        delivery_notice: deliveryNotice,
         last_error: latestDeliv?.last_error ?? null,
         deduplicated: sent.deduplicated,
       })
@@ -1522,15 +1631,18 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         return Response.json({ error: "Agent token may not impersonate 'user'" }, { status: 403 })
       }
 
-      const res = db.postChannelMessage({
-        senderId,
-        channelId: body.channel,
-        body: body.message,
-        replyToId: body.reply_to_id ?? null,
-        clientMessageId: body.client_message_id,
-        allowMentionAll: authRes.role === 'ui',
-      })
-      const senderRole = res.deduplicated ? null : profile.snapshotMessageRole(res.message.id, res.message.channel_id!, senderId)
+      const { res, senderRole } = db.db.transaction(() => {
+        const res = db.postChannelMessage({
+          senderId,
+          channelId: body.channel,
+          body: body.message,
+          replyToId: body.reply_to_id ?? null,
+          clientMessageId: body.client_message_id,
+          allowMentionAll: authRes.role === 'ui',
+        })
+        const senderRole = res.deduplicated ? null : profile.snapshotMessageRole(res.message.id, res.message.channel_id!, senderId)
+        return { res, senderRole }
+      }).immediate()
 
       for (const d of res.deliveries) {
         events.emit(`inbox:${d.recipient_id}`)
@@ -1578,6 +1690,41 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       return Response.json({ ok: true, channel: body.channel, messages: profile.withSenderRoles(messages) })
     },
 
+    'POST /api/ui/release-binding': async (req, _url, authRes) => {
+      if (authRes.role !== 'ui') {
+        return Response.json({ error: 'UI token required to release a binding' }, { status: 403 })
+      }
+      const body = await readJsonBody<{ agent_id?: string; binding_revision?: string }>(req)
+      if (typeof body.agent_id !== 'string' || typeof body.binding_revision !== 'string') {
+        return Response.json({ error: 'Agent ID and binding revision are required' }, { status: 400 })
+      }
+      const agentId = body.agent_id.trim().toLowerCase()
+      const session = latestCurrentSession(agentId)
+      if (!session?.session_token_hash ||
+          bindingRevision(session) !== body.binding_revision ||
+          getActiveAdapterSocket(agentId)) {
+        return Response.json({ error: 'The binding has changed or the agent is connected. Refresh and try again.' }, { status: 409 })
+      }
+
+      db.db.query(`
+        UPDATE agent_sessions SET is_current = 0, session_token_hash = NULL
+        WHERE id = ?
+      `).run(session.id)
+      const token = agentSessionTokens.get(agentId)
+      if (token) sessionTokens.delete(token)
+      agentSessionTokens.delete(agentId)
+      roster.clearPrivateAgyCredentials(agentId)
+      notifyUiStateChanged()
+      return Response.json({ ok: true })
+    },
+
+    'GET /api/ui/codex-registrations': (_req, _url, authRes) => {
+      if (authRes.role !== 'ui') {
+        return Response.json({ error: 'UI token required for Codex registration diagnostics' }, { status: 403 })
+      }
+      return Response.json({ registrations: registrationDiagnostics.listProvisionalCodexRegistrations() })
+    },
+
     'GET /api/ui/state': (_req, url, authRes) => {
       if (authRes.role !== 'ui') {
         return Response.json({ error: 'UI token required for firehose view' }, { status: 403 })
@@ -1588,14 +1735,17 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       const beforeSeq =
         rawBefore !== null && rawBefore !== '' && Number.isFinite(Number(rawBefore)) ? Number(rawBefore) : undefined
 
-      const agents = buildAgentRosterSummary()
+      const agents = buildAgentRosterSummary(true)
       const chans = db.listChannels(false)
       const page = db.getRecentMessages(limit, beforeSeq)
       const uiRoles = profile.getMessageRoles(page.messages.map(m => m.id))
+      const retired = db.retiredHandles()
       const enrichedMsgs = page.messages.map(m => {
         const delivs = db.db
-          .query('SELECT recipient_id, status, last_error FROM deliveries WHERE message_id = ?')
+          .query<{ recipient_id: string; status: string; last_error: string | null }, [string]>(
+            'SELECT recipient_id, status, last_error FROM deliveries WHERE message_id = ?')
           .all(m.id)
+          .filter(d => !retired.has(d.recipient_id))
         return { ...m, deliveries: delivs, sender_role: uiRoles.get(m.id) ?? null }
       })
       return Response.json({
@@ -1606,6 +1756,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         messages: enrichedMsgs,
         hasMoreMessages: page.hasMore,
         stuckDeliveries: db.getStuckDeliveries(),
+        deliveryIssueCounts: db.getDeliveryIssueCounts(),
       })
     },
 

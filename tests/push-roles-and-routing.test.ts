@@ -221,7 +221,7 @@ describe('push role propagation, codex socket directory permissions, and status/
       expect(getSt.status).toBe(0)
       expect(JSON.parse(getSt.stdout).statuses[0].status).toMatchObject({ emoji: '🧪', message: 'Running audit suite' })
 
-      const setRole = await runCli(['set-role', '#general', 'worker-a', 'Verifier', '--emoji', '✅'])
+      const setRole = await runCli(['--as-operator', 'set-role', '#general', 'worker-a', 'Verifier', '--emoji', '✅'])
       expect(setRole.status).toBe(0)
       expect(JSON.parse(setRole.stdout).role).toMatchObject({ title: 'Verifier', emoji: '✅', assigned_by: 'user' })
 

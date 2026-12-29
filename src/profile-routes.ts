@@ -131,6 +131,7 @@ export function createProfileRoutes(ctx: ProfileRouteContext): Record<string, Ro
 
       // Self-assignment is quiet. A role someone else assigns (or clears) is announced to the channel as a
       // passive system event so the change is visible to every member, including the one it applies to.
+      let announced = false
       if (assignedByOther) {
         try {
           db.postChannelMessage({
@@ -139,6 +140,7 @@ export function createProfileRoutes(ctx: ProfileRouteContext): Record<string, Ro
             body: announcement,
             systemEvent: eventPayload as { type: string },
           })
+          announced = true
         } catch (err) {
           console.error(`[turnbus] could not announce role change in ${channel.id}:`, err)
         }
@@ -150,7 +152,7 @@ export function createProfileRoutes(ctx: ProfileRouteContext): Record<string, Ro
         agent_id: target,
         role: body.clear === true ? null : profile.getRole(channel.id, target),
         ...(body.clear === true ? { cleared: true } : {}),
-        announced: assignedByOther,
+        announced,
       })
     },
 

@@ -135,17 +135,17 @@ describe('stdio MCP server & CLI end-to-end integration', () => {
       const uiUrl = await runCli(['ui'])
       expect(uiUrl).toContain(`#token=${daemon.auth.uiToken}`)
 
-      const cliFanout = JSON.parse(await runCli(['fanout', 'bob,carol', 'CLI fanout check', '--from', 'user']))
+      const cliFanout = JSON.parse(await runCli(['--as-operator', 'fanout', 'bob,carol', 'CLI fanout check', '--from', 'user']))
       expect(cliFanout.ok).toBe(true)
       expect(cliFanout.total_recipients).toBe(2)
 
-      const bobCliInbox = JSON.parse(await runCli(['inbox', '--for', 'bob']))
+      const bobCliInbox = JSON.parse(await runCli(['--as-operator', 'inbox', '--for', 'bob']))
       expect(bobCliInbox.ok).toBe(true)
       expect(bobCliInbox.messages.length).toBe(1)
 
-      const cliPause = JSON.parse(await runCli(['pause']))
+      const cliPause = JSON.parse(await runCli(['--as-operator', 'pause']))
       expect(cliPause.paused).toBe(true)
-      const cliUnpause = JSON.parse(await runCli(['unpause']))
+      const cliUnpause = JSON.parse(await runCli(['--as-operator', 'unpause']))
       expect(cliUnpause.paused).toBe(false)
     } finally {
       await daemon.stop()

@@ -920,3 +920,238 @@ describe('stdio MCP server security', () => {
     }
   }, 30_000)
 })
+
+describe('operator binding recovery', () => {
+  test('releasing a legacy Antigravity binding requires operator authorization and preserves its inbox', async () => {
+    const daemon = startDaemon(tmp('tb-release-agy-'))
+    try {
+      const base = {
+        tool: 'agy',
+        explicitAgentId: 'sage',
+        workspaceCwd: ws('release-agy'),
+        pid: 43001,
+        processStartedAt: '9001',
+      }
+      const first = await register(daemon, base)
+      expect(first.status).toBe(200)
+      expect(first.json.session.native_session_id).toStartWith('pid:')
+      await call(daemon, 'POST', '/api/messages/send', { to: 'sage', message: 'Preserve this message' }, { role: 'ui' })
+      const blocked = await register(daemon, { ...base, nativeSessionId: 'sage-conversation' })
+      expect(blocked.status).toBe(403)
+
+      const agentView = await call(daemon, 'GET', '/api/agents')
+      expect(agentView.json.agents.find((agent: { id: string }) => agent.id === 'sage')).not.toHaveProperty('bindingRevision')
+      const uiView = await call(daemon, 'GET', '/api/ui/state', undefined, { role: 'ui' })
+      const revision = uiView.json.agents.find((agent: { id: string }) => agent.id === 'sage').bindingRevision
+      expect(typeof revision).toBe('string')
+      const release = { agent_id: 'sage', binding_revision: revision }
+      expect((await call(daemon, 'POST', '/api/ui/release-binding', release)).status).toBe(403)
+      const wrongRevision = { ...release, binding_revision: 'stale' }
+      expect((await call(daemon, 'POST', '/api/ui/release-binding', wrongRevision, { role: 'ui' })).status).toBe(409)
+
+      const { sock, outcome } = await openAdapter(daemon, { agentId: 'sage', sessionToken: first.json.sessionToken })
+      try {
+        expect(outcome).toBe('ok')
+        expect((await call(daemon, 'POST', '/api/ui/release-binding', release, { role: 'ui' })).status).toBe(409)
+      } finally {
+        await new Promise<void>(resolve => {
+          sock.once('close', () => resolve())
+          sock.close()
+        })
+      }
+
+      expect((await call(daemon, 'POST', '/api/ui/release-binding', release, { role: 'ui' })).status).toBe(200)
+      const inbox = { caller_id: 'sage', limit: 10 }
+      const oldToken = await call(daemon, 'POST', '/api/messages/inbox', inbox, { sessionToken: first.json.sessionToken })
+      expect(oldToken.json.code).toBe('INVALID_SESSION_TOKEN')
+
+      const recovered = await register(daemon, { ...base, nativeSessionId: 'sage-conversation' })
+      expect(recovered.status).toBe(200)
+      expect(recovered.json.agentId).toBe('sage')
+      expect(recovered.json.sessionToken).not.toBe(first.json.sessionToken)
+      expect(daemon.db.getUnreadCounts('sage').actionable).toBe(1)
+      expect((await call(daemon, 'POST', '/api/messages/inbox', inbox, { sessionToken: recovered.json.sessionToken })).status).toBe(200)
+    } finally {
+      await daemon.stop()
+    }
+  })
+})
+
+describe('in-place MCP reconnect', () => {
+  const dead = new Set<number>()
+  const alive = (pid: number) => !dead.has(pid)
+  let descends = true
+  const start = (stateDir: string) =>
+    startTurnBusDaemon({
+      port: 0,
+      stateDir,
+      reconcileIntervalMs: 0,
+      codexRpc: noopCodexRpc,
+      isProcessAlive: alive,
+      isDescendantProcess: () => descends,
+    } as any)
+  const HOST = { pid: 41001, processStartedAt: '9001' }
+  const base = (mcpPid: number, extra: Record<string, unknown> = {}) => ({
+    tool: 'claude',
+    workspaceCwd: '',
+    nativeSessionId: 'native-reconnect-1',
+    ...HOST,
+    mcpPid,
+    mcpProcessStartedAt: `m${mcpPid}`,
+    issueSessionToken: true,
+    ...extra,
+  })
+
+  async function setup() {
+    dead.clear()
+    descends = true
+    const daemon = start(tmp('tb-reattach-'))
+    const cwd = ws('reattach')
+    const first = await register(daemon, base(51001, { workspaceCwd: cwd }))
+    expect(first.status).toBe(200)
+    const id = first.json.agent_id ?? first.json.agentId ?? first.json.session?.agent_id
+    expect(typeof id).toBe('string')
+    return { daemon, cwd, first, id }
+  }
+
+  test('a new MCP child cannot re-attach while the token holder is still alive', async () => {
+    const { daemon, cwd } = await setup()
+    try {
+      const r = await register(daemon, base(51002, { workspaceCwd: cwd }))
+      expect(r.status).toBe(403)
+      expect(r.json.code).toBe('SESSION_TOKEN_REQUIRED')
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('once the token holder has exited, the same native session re-attaches and gets a fresh token', async () => {
+    const { daemon, cwd, first } = await setup()
+    try {
+      dead.add(51001)
+      const r = await register(daemon, base(51002, { workspaceCwd: cwd }))
+      expect(r.status).toBe(200)
+      expect(typeof r.json.sessionToken).toBe('string')
+      expect(r.json.sessionToken).not.toBe(first.json.sessionToken)
+      // The dead holder's token no longer authenticates, the new one does.
+      const id = r.json.agent_id ?? r.json.agentId ?? r.json.session?.agent_id
+      const stale = await call(daemon, 'POST', '/api/messages/inbox', { caller_id: id, limit: 1 }, { sessionToken: first.json.sessionToken })
+      expect(stale.status).toBe(403)
+      const fresh = await call(daemon, 'POST', '/api/messages/inbox', { caller_id: id, limit: 1 }, { sessionToken: r.json.sessionToken })
+      expect(fresh.status).toBe(200)
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('a session with no recorded holder is not re-attached without its token, even from a descendant of its host', async () => {
+    dead.clear()
+    descends = true
+    const daemon = start(tmp('tb-reattach-legacy-'))
+    try {
+      const cwd = ws('reattach-legacy')
+      const legacy = await register(daemon, base(0, { workspaceCwd: cwd, mcpPid: undefined, mcpProcessStartedAt: undefined }))
+      expect(legacy.status).toBe(200)
+      const id = legacy.json.agent_id ?? legacy.json.agentId ?? legacy.json.session?.agent_id
+
+      const r = await register(daemon, base(53001, { workspaceCwd: cwd }))
+      expect(r.status).toBe(403)
+      expect(r.json.code).toBe('SESSION_TOKEN_REQUIRED')
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('a background renewal that rewrites capabilities keeps the recorded MCP holder', async () => {
+    const { daemon, cwd, id } = await setup()
+    try {
+      daemon.db.bindAgentSession({
+        agentId: id,
+        endpointKey: 'claude:local',
+        nativeSessionId: 'native-reconnect-1',
+        workspace: cwd,
+        pid: HOST.pid,
+        processStartedAt: HOST.processStartedAt,
+        capabilities: { push: 'none' },
+      })
+      dead.add(51001)
+      const r = await register(daemon, base(51002, { workspaceCwd: cwd }))
+      expect(r.status).toBe(200)
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('a dead holder does not let a different native session or a claim-less caller in', async () => {
+    const { daemon, cwd, id } = await setup()
+    try {
+      dead.add(51001)
+      // A different native session is a different agent: it must not inherit the first handle.
+      const otherNative = await register(daemon, base(51002, { workspaceCwd: cwd, nativeSessionId: 'native-other' }))
+      expect(otherNative.json.agent_id ?? otherNative.json.agentId ?? otherNative.json.session?.agent_id).not.toBe(id)
+      const noClaim = await register(daemon, base(51003, { workspaceCwd: cwd, mcpPid: undefined, mcpProcessStartedAt: undefined }))
+      expect(noClaim.status).toBe(403)
+      const deadClaim = await register(daemon, base(51001, { workspaceCwd: cwd }))
+      expect(deadClaim.status).toBe(403)
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('a replacement child that does not descend from the session host, or whose host differs, is refused', async () => {
+    const { daemon, cwd, id } = await setup()
+    try {
+      dead.add(51001)
+      descends = false
+      const stranger = await register(daemon, base(51002, { workspaceCwd: cwd }))
+      expect(stranger.status).toBe(403)
+      descends = true
+      // A different host process is a different session, never the original handle.
+      const otherHost = await register(daemon, base(51002, { workspaceCwd: cwd, pid: 41002, processStartedAt: '9002' }))
+      expect(otherHost.json.agentId ?? otherHost.json.agent_id ?? otherHost.json.session?.agent_id).not.toBe(id)
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test('Antigravity: pid-bound session, replaced MCP child, then the real conversation id arrives', async () => {
+    dead.clear()
+    descends = true
+    const daemon = start(tmp('tb-reattach-agy-'))
+    try {
+      const cwd = ws('reattach-agy')
+      const agy = (mcpPid: number, extra: Record<string, unknown> = {}) => ({
+        tool: 'agy',
+        workspaceCwd: cwd,
+        ...HOST,
+        mcpPid,
+        mcpProcessStartedAt: `m${mcpPid}`,
+        issueSessionToken: true,
+        ...extra,
+      })
+      const first = await register(daemon, agy(52001))
+      expect(first.status).toBe(200)
+      const id = first.json.agent_id ?? first.json.agentId ?? first.json.session?.agent_id
+      expect(first.json.session.native_session_id.startsWith('pid:')).toBe(true)
+
+      // The old child is still alive: refused.
+      expect((await register(daemon, agy(52002))).status).toBe(403)
+
+      // The old child exits while the agy host keeps running: the replacement re-attaches to the SAME handle.
+      dead.add(52001)
+      const again = await register(daemon, agy(52002))
+      expect(again.status).toBe(200)
+      expect(again.json.agent_id ?? again.json.agentId ?? again.json.session?.agent_id).toBe(id)
+      expect(again.json.sessionToken).not.toBe(first.json.sessionToken)
+
+      // A real conversation id then upgrades the provisional binding without a manual release.
+      const upgraded = await register(daemon, agy(52002, { nativeSessionId: 'conv-real-1', sessionToken: undefined }), {
+        sessionToken: again.json.sessionToken,
+      })
+      expect(upgraded.status).toBe(200)
+      expect(upgraded.json.session.native_session_id).toBe('conv-real-1')
+    } finally {
+      await daemon.stop()
+    }
+  })
+})

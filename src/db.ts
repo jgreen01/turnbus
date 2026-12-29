@@ -86,6 +86,8 @@ export const MAX_MESSAGE_BYTES = 256 * 1024
 export const DEFAULT_SESSION_LEASE_MS = 60_000
 export const MAX_PUSH_ATTEMPTS = 5
 const DAY_MS = 24 * 60 * 60 * 1000
+/** How long a generated handle may go without a live session before it is treated as retired. */
+export const RETIRE_GRACE_MS = 10 * 60_000
 const UNREAD_DELIVERY_STATUSES = "('queued', 'pushed', 'failed', 'unknown')"
 const PASSIVE_DELIVERY = `d.wake_required = 0 AND m.channel_id IS NOT NULL
   AND d.hold_reason IS NULL AND d.status = 'queued'`
@@ -721,13 +723,51 @@ export class TurnBusDB {
     }
   }
 
+  /**
+   * A handle the bus made up for an extra session: an existing handle plus six hex digits, e.g. `rowan-0408f7`.
+   * The suffix alone is not enough, since a folder name such as `challenge-201332` can end the same way.
+   */
+  isGeneratedHandle(agentId: string): boolean {
+    const base = /^(.+)-[0-9a-f]{6}$/.exec(agentId)?.[1]
+    return base !== undefined && this.getAgent(base) !== null
+  }
+
+  /**
+   * Generated handles whose session has ended. Accounts, memberships and history are kept, so a returning session
+   * needs nothing undone, but meanwhile they stay out of member lists, the roster and new channel fan-out.
+   * Named handles, aliases, workspace defaults and 'always' members are never retired.
+   */
+  retiredHandles(now = Date.now()): Set<string> {
+    const cutoff = now - RETIRE_GRACE_MS
+    const rows = this.db.query<{ id: string }, [number, number]>(`
+      SELECT a.id FROM agents a
+      WHERE a.tool != 'user' AND a.aliases = '[]' AND a.updated_at < ?
+        AND a.id GLOB '*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+        AND EXISTS (SELECT 1 FROM agents base WHERE base.id = substr(a.id, 1, length(a.id) - 7))
+        AND NOT EXISTS (SELECT 1 FROM workspace_rules r WHERE r.handle = a.id)
+        AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.agent_id = a.id AND cm.wake_mode = 'always')
+        AND NOT EXISTS (
+          SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id AND s.is_current = 1 AND s.lease_expires_at > ?
+        )
+    `).all(cutoff, cutoff)
+    return new Set(rows.map(row => row.id))
+  }
+
   listChannels(includeArchived = false) {
     const rows = (
       includeArchived
         ? this.db.query(`SELECT id FROM channels ORDER BY id ASC`).all()
         : this.db.query(`SELECT id FROM channels WHERE archived_at IS NULL ORDER BY id ASC`).all()
     ) as Array<{ id: string }>
-    return rows.map(r => this.getChannel(r.id)!)
+    const retired = this.retiredHandles()
+    return rows.map(r => {
+      const channel = this.getChannel(r.id)!
+      return {
+        ...channel,
+        members: channel.members.filter(id => !retired.has(id)),
+        memberPolicies: channel.memberPolicies.filter(m => !retired.has(m.agent_id)),
+      }
+    })
   }
 
   getWorkspaceChannel(workspacePath: string) {
@@ -827,8 +867,9 @@ export class TurnBusDB {
             ORDER BY a.id ASC
           `)
           .all(Number(options.excludeExpiredSessions === true), now) as Array<{ id: string; workspace: string }>
+        const retired = this.retiredHandles(now)
         for (const a of allAgents) {
-          if (a.id === handle) continue
+          if (a.id === handle || retired.has(a.id)) continue
           if (isSameOrSubpath(a.workspace, ownChan.workspace).match) {
             tryAutoJoin(ownChan.id, ownChan.workspace, a.id)
           }
@@ -919,7 +960,7 @@ export class TurnBusDB {
     validateIdentifierLength(params.nativeSessionId, 'nativeSessionId')
     const leaseExpiresAt = now + (params.leaseMs ?? DEFAULT_SESSION_LEASE_MS)
     const agentId = normalizeHandle(params.agentId)
-    const capabilitiesJson = JSON.stringify(params.capabilities ?? {})
+    let capabilitiesJson = JSON.stringify(params.capabilities ?? {})
     const pushConfigJson = JSON.stringify(params.pushConfig ?? {})
 
     const tx = this.db.transaction(() => {
@@ -944,6 +985,19 @@ export class TurnBusDB {
       const currentForHandle = this.db.query(`
         SELECT * FROM agent_sessions WHERE agent_id = ? AND is_current = 1
       `).get(agentId) as AgentSessionRecord | null
+
+      // Background renewals (reconcile, hooks) know nothing about which MCP child holds the session token. They
+      // must not erase that record, or an in-place reconnect could never prove the old holder is gone. Read it from
+      // the row being replaced, which under endpoint aliasing is not always the exact endpoint/native match.
+      const priorRow = currentForHandle?.native_session_id === params.nativeSessionId ? currentForHandle : existingByNative
+      if (priorRow && priorRow.agent_id === agentId && !(params.capabilities && 'mcp' in params.capabilities)) {
+        try {
+          const prevMcp = (JSON.parse(priorRow.capabilities || '{}') as { mcp?: unknown }).mcp
+          if (prevMcp && typeof prevMcp === 'object') capabilitiesJson = JSON.stringify({ ...(params.capabilities ?? {}), mcp: prevMcp })
+        } catch {
+          // an unreadable capabilities blob just means there is nothing to preserve
+        }
+      }
 
       if (currentForHandle && currentForHandle.native_session_id === params.nativeSessionId) {
         const nextEndpointKey =
@@ -1819,7 +1873,8 @@ export class TurnBusDB {
       UPDATE deliveries SET next_retry_at = ?
       WHERE status = 'queued' AND hold_reason IS NOT NULL
         AND (? IS NULL OR recipient_id = ?)
-    `).run(now, recipient, recipient).changes
+        AND next_retry_at > ?
+    `).run(now, recipient, recipient, now).changes
   }
 
   recoverInterruptedDeliveries(now = Date.now()): { requeued: number; markedUnknown: number; expiredWaits: number } {
@@ -1878,18 +1933,24 @@ export class TurnBusDB {
       AND NOT EXISTS (SELECT 1 FROM reply_waits w WHERE w.caller_agent_id = a.id OR w.expected_replier_id = a.id)
       AND NOT EXISTS (SELECT 1 FROM message_revisions r WHERE r.editor_id = a.id)
       AND NOT EXISTS (SELECT 1 FROM channel_opt_outs o WHERE o.agent_id = a.id)
-      AND NOT EXISTS (
-        SELECT 1 FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
-        WHERE cm.agent_id = a.id AND (cm.wake_mode != 'mention' OR (c.workspace IS NULL AND c.id != '#general'))
-      )
       ${profileChecks.map(check => `AND ${check}`).join(' ')}
     `
+    const noDeliberateMembership = `NOT EXISTS (
+      SELECT 1 FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
+      WHERE cm.agent_id = a.id AND (cm.wake_mode != 'mention' OR (c.workspace IS NULL AND c.id != '#general'))
+    )`
+    // A generated handle that was only ever bound to a process can never reconnect, so automatic memberships are
+    // moot. 'always' is only ever set on purpose, so it still keeps the handle.
+    const deadProvisional = `(NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.agent_id = a.id AND cm.wake_mode = 'always')
+      AND a.id GLOB '*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+      AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id AND s.native_session_id GLOB 'pid:*')
+      AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id AND s.native_session_id NOT GLOB 'pid:*'))`
     const staleCount = this.db.query(`
       DELETE FROM agents AS a WHERE a.tool != 'user' AND a.updated_at < ? AND a.aliases = '[]'
         AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.id)
         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender_id = a.id OR m.recipient_id = a.id)
         AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient_id = a.id)
-        AND ${durableReferences}
+        AND ${durableReferences} AND ${noDeliberateMembership}
       RETURNING id
     `).all(staleBefore).length
 
@@ -1911,7 +1972,7 @@ export class TurnBusDB {
           SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
           WHERE d.recipient_id = a.id AND (d.wake_required = 1 OR m.channel_id IS NULL)
         )
-        AND ${durableReferences}
+        AND ${durableReferences} AND (${deadProvisional} OR ${noDeliberateMembership})
     `).all(ghostBefore, now)
     const ghosts = new Set(candidates.map(row => row.id))
     if (!ghosts.size) return staleCount
@@ -1963,7 +2024,7 @@ export class TurnBusDB {
     staleAgentRetentionMs?: number
     ghostAgentRetentionMs?: number
     checkpointWal?: boolean
-  } = {}): { prunedAttempts: number; prunedSessions: number; prunedAgents: number } {
+  } = {}): { prunedAttempts: number; prunedSessions: number; prunedAgents: number; droppedDeliveries: number } {
     const now = options.now ?? Date.now()
     const result = this.db.transaction(() => {
       let prunedAttempts = this.db.query(`
@@ -1983,10 +2044,22 @@ export class TurnBusDB {
       const prunedSessions = this.db.query(`
         DELETE FROM agent_sessions WHERE is_current = 0 AND last_seen_at < ?
       `).run(now - (options.sessionRetentionMs ?? 7 * DAY_MS)).changes
+      // Nothing is listening on a retired handle, so its passive channel copies are only clutter (the messages stay in
+      // channel history). A handle that only ever had a process id cannot return, so every undelivered copy goes.
+      const droppedDeliveries = this.db.query(`
+        DELETE FROM deliveries
+        WHERE recipient_id IN (SELECT value FROM json_each(?)) AND status != 'acked' AND active_claim_token IS NULL
+          AND ((wake_required = 0 AND EXISTS (
+                SELECT 1 FROM messages m WHERE m.id = deliveries.message_id AND m.channel_id IS NOT NULL))
+            OR (EXISTS (SELECT 1 FROM agent_sessions s
+                  WHERE s.agent_id = deliveries.recipient_id AND s.native_session_id GLOB 'pid:*')
+              AND NOT EXISTS (SELECT 1 FROM agent_sessions s
+                  WHERE s.agent_id = deliveries.recipient_id AND s.native_session_id NOT GLOB 'pid:*')))
+      `).run(JSON.stringify([...this.retiredHandles(now)])).changes
       const prunedAgents = this.pruneInactiveAgents(
         now, now - (options.staleAgentRetentionMs ?? 30 * DAY_MS), now - (options.ghostAgentRetentionMs ?? 5 * 60_000)
       )
-      return { prunedAttempts, prunedSessions, prunedAgents }
+      return { prunedAttempts, prunedSessions, prunedAgents, droppedDeliveries }
     }).immediate()
 
     if (options.checkpointWal) this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -2109,6 +2182,16 @@ export class TurnBusDB {
     return { actionable: counts.total - counts.passive, ...counts }
   }
 
+  getDeliveryIssueCounts(): { held: number; unknown: number; failed: number; pushedUnacked: number } {
+    return this.db.query<{ held: number; unknown: number; failed: number; pushedUnacked: number }, []>(`
+      SELECT COUNT(*) FILTER (WHERE status = 'queued' AND hold_reason IS NOT NULL) AS held,
+             COUNT(*) FILTER (WHERE status = 'unknown') AS unknown,
+             COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+             COUNT(*) FILTER (WHERE status = 'pushed') AS pushedUnacked
+      FROM deliveries WHERE status IN ('queued', 'unknown', 'failed', 'pushed')
+    `).get()!
+  }
+
   getStuckDeliveries(limit = 50): Array<{
     id: string
     message_id: string
@@ -2209,6 +2292,8 @@ export class TurnBusDB {
       const validMentionsSet = new Set(Array.from(memberMap.keys()).filter(id => id !== 'user'))
       let finalMentions: string[] = []
       let mentionAll = false
+      const retired = this.retiredHandles(now)
+      let namedExplicitly = new Set<string>()
 
       if (!isSystemEvent) {
         const parsed = parseChannelMentions(params.body, validMentionsSet)
@@ -2216,8 +2301,9 @@ export class TurnBusDB {
           throw new Error(`Channel broadcast (@all / @channel) requires operator permission`)
         }
         mentionAll = parsed.mentionAll
+        namedExplicitly = new Set(parsed.mentions)
         finalMentions = parsed.mentionAll
-          ? Array.from(validMentionsSet).filter(id => id !== senderId).sort()
+          ? Array.from(validMentionsSet).filter(id => id !== senderId && !retired.has(id)).sort()
           : parsed.mentions.filter(id => id !== senderId)
       }
       const mentionedSet = new Set(finalMentions)
@@ -2251,6 +2337,7 @@ export class TurnBusDB {
       const deliveries: DeliveryRecord[] = []
       for (const [memberId, wakeMode] of memberMap.entries()) {
         if (memberId === senderId) continue
+        if (retired.has(memberId) && !namedExplicitly.has(memberId)) continue
         if (isSystemEvent) {
           this.db.query(`
             INSERT INTO deliveries (

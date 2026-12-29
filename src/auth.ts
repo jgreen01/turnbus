@@ -79,7 +79,7 @@ export function readAgentToken(stateDir = getDefaultStateDir()): string {
     const fileTok = readFileSync(tokenPath, 'utf-8').trim()
     if (fileTok.length >= MIN_TOKEN_LENGTH) return fileTok
   }
-  return initBusAuth(stateDir).agentToken
+  return loadOrCreateToken(join(ensureStateDir(stateDir), 'agent.token'))
 }
 
 export function readUiToken(stateDir = getDefaultStateDir()): string {

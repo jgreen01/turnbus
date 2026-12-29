@@ -21,6 +21,7 @@ export interface PushDispatcherDeps {
   maxAgentReplyDepth?: number
   hasLiveConnection?: (agentId: string) => boolean
   onDeliveryStateChange?: (deliveryId: number, messageId: string, recipientId: string, status: string) => void
+  onHoldTransition?: (deliveryId: number, recipientId: string, reason: string) => void
 }
 
 const HOLD_STAGES = new Set([
@@ -31,6 +32,14 @@ const HOLD_STAGES = new Set([
   'blocked_on_approval_or_input',
 ])
 const HOLD_RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000]
+const HOLD_TRANSITION_REASONS = new Set([
+  'codex_unbound',
+  'claude_channel_unavailable',
+  'missing_agy_credentials',
+  'agy_session_inactive',
+  'agy_credential_session_mismatch',
+])
+const HOLD_FALLBACK_MS = 30 * 60_000
 const AGY_LS_UNREACHABLE = /\b(dial tcp|Unavailable|ECONNREFUSED|connection refused)\b|\b(?:LS|language server)\b.{0,60}\bunreachable\b|\bunreachable\b.{0,60}\b(?:LS|language server)\b/i
 
 export class PushDispatcher {
@@ -107,7 +116,9 @@ export class PushDispatcher {
     const selfLower = selfAgentId?.toLowerCase() ?? null
     for (const owner of owners) {
       if (selfLower && owner.agent_id === selfLower) continue
-      if (this.deps.roster.isSessionActive(owner)) return true
+      // A named handle keeps its thread after its MCP process exits: the app-server still runs the thread and push
+      // still reaches it. Only a generated stand-in gives its thread up.
+      if (!this.deps.db.isGeneratedHandle(owner.agent_id) || this.deps.roster.isSessionActive(owner)) return true
     }
     return false
   }
@@ -304,7 +315,9 @@ export class PushDispatcher {
     error?: string,
     disableWake = false
   ): void {
-    const delay = HOLD_RETRY_DELAYS_MS[Math.min(item.delivery.hold_count, HOLD_RETRY_DELAYS_MS.length - 1)]
+    const delay = HOLD_TRANSITION_REASONS.has(stage)
+      ? HOLD_FALLBACK_MS
+      : HOLD_RETRY_DELAYS_MS[Math.min(item.delivery.hold_count, HOLD_RETRY_DELAYS_MS.length - 1)]
     const updated = this.deps.db.completeDeliveryAttempt({
       deliveryId: item.delivery.id,
       claimToken: item.claimToken,
@@ -315,7 +328,10 @@ export class PushDispatcher {
       holdInInbox: true,
       disableWake,
     })
-    this.deps.onDeliveryStateChange?.(item.delivery.id, item.message.id, item.delivery.recipient_id, updated?.status ?? 'queued')
+    if (updated?.status === 'queued' && updated.hold_reason === stage && item.delivery.hold_reason !== stage) {
+      this.deps.onHoldTransition?.(item.delivery.id, item.delivery.recipient_id, stage)
+      this.deps.onDeliveryStateChange?.(item.delivery.id, item.message.id, item.delivery.recipient_id, updated.status)
+    }
   }
 
   private finishAttempt(

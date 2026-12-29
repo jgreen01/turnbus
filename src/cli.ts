@@ -1,11 +1,30 @@
 #!/usr/bin/env bun
 import { basename } from 'node:path'
-import { getDefaultStateDir, initBusAuth, readAgentToken } from './auth.ts'
+import { getDefaultStateDir, readAgentToken, readUiToken } from './auth.ts'
+import { ClaudeSessionToken } from './claude-session-token.ts'
 import { ensureDaemonRunning } from './mcp-server.ts'
 import { canonicalizePath, discoverAgyAncestorProcess, discoverClaudeSessionByParentWalk } from './roster.ts'
 
+function parseCliArgs(rawArgs: string[]): { args: string[]; asOperator: boolean } {
+  const args: string[] = []
+  let asOperator = process.env.TURNBUS_CLI_OPERATOR === '1'
+  let afterDoubleDash = false
+  for (const arg of rawArgs) {
+    if (!afterDoubleDash && arg === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && (arg === '--as-operator' || arg === '--operator')) {
+      asOperator = true
+      continue
+    }
+    args.push(arg)
+  }
+  return { args, asOperator }
+}
+
 async function main() {
-  const args = process.argv.slice(2)
+  const { args, asOperator } = parseCliArgs(process.argv.slice(2))
   const cmd = args[0] ?? 'help'
   const daemonUrl = process.env.TURNBUS_URL ?? 'http://127.0.0.1:8790'
   const stateDir = getDefaultStateDir()
@@ -26,17 +45,22 @@ async function main() {
     process.exit(1)
   }
 
-  const auth = initBusAuth(stateDir)
-  const token = readAgentToken(stateDir)
   const host = new URL(daemonUrl).host
 
   if (cmd === 'ui' || cmd === 'ui-url') {
-    console.log(`${daemonUrl}/#token=${auth.uiToken}`)
+    console.log(`${daemonUrl}/#token=${readUiToken(stateDir)}`)
     return
   }
 
+  // Least-privilege default: only read ui.token when the operator explicitly opts in.
+  const uiToken = asOperator ? readUiToken(stateDir) : null
+  const token = asOperator ? null : readAgentToken(stateDir)
+
+  let ownHandle: string | null = null
+
   function inferCaller(): string {
     if (process.env.TURNBUS_HANDLE) return process.env.TURNBUS_HANDLE.toLowerCase()
+    if (ownHandle) return ownHandle
     const folder = basename(canonicalizePath(process.cwd()) ?? process.cwd())
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
@@ -47,29 +71,29 @@ async function main() {
     return 'user'
   }
 
-  let sessionToken: string | null = null
-  let registeredAgentId: string | null = null
+  let sessionToken: string | null = process.env.TURNBUS_SESSION_TOKEN?.trim() || null
+  let registeredAgentId: string | null = process.env.TURNBUS_HANDLE?.trim().toLowerCase() || null
 
   async function api(
     path: string,
     method: 'GET' | 'POST',
     body?: unknown,
     caller?: string,
-    useUiToken = true,
+    useUiToken = asOperator,
     timeoutMs = 15_000
   ): Promise<any> {
-    const includeSessionToken = Boolean(sessionToken && (!caller || caller === registeredAgentId))
+    const includeSessionToken = Boolean(sessionToken && (!caller || !registeredAgentId || caller === registeredAgentId))
     const res = await fetch(`${daemonUrl}${path}`, {
       method,
       headers: {
         Host: host,
         ...(useUiToken
           ? {
-              'x-turnbus-ui-token': auth.uiToken,
+              'x-turnbus-ui-token': uiToken!,
               ...(caller ? { 'x-turnbus-caller': caller } : {}),
             }
           : {
-              Authorization: `Bearer ${token}`,
+              Authorization: `Bearer ${token!}`,
               ...(includeSessionToken ? { 'x-turnbus-session-token': sessionToken! } : {}),
               ...(caller ? { 'x-turnbus-caller': caller } : {}),
             }),
@@ -81,10 +105,31 @@ async function main() {
     })
     const data = (await res.json().catch(() => ({}))) as any
     if (!res.ok) {
-      console.error(`Error (${res.status}): ${data?.error || res.statusText}`)
+      const hint =
+        res.status === 403 && !useUiToken
+          ? ' (run inside the agent session that owns this handle or set TURNBUS_SESSION_TOKEN; operators can pass --as-operator or set TURNBUS_CLI_OPERATOR=1)'
+          : ''
+      console.error(`Error (${res.status}): ${data?.error || res.statusText}${hint}`)
       process.exit(1)
     }
     return data
+  }
+
+  // Inside an agent's own session, act as the handle bound to it, with the credential its MCP server saved.
+  const nativeSessionId = asOperator
+    ? null
+    : process.env.ANTIGRAVITY_CONVERSATION_ID ||
+      discoverClaudeSessionByParentWalk(process.ppid)?.sessionId ||
+      process.env.CODEX_THREAD_ID ||
+      process.env.CODEX_SESSION_ID ||
+      null
+  if (nativeSessionId) {
+    const { agents } = await api('/api/agents', 'GET')
+    const own = agents.find((a: { nativeSessionId: string | null }) => a.nativeSessionId === nativeSessionId)
+    if (own && (!registeredAgentId || registeredAgentId === own.id)) {
+      ownHandle = registeredAgentId = own.id
+      sessionToken ??= new ClaudeSessionToken(stateDir, daemonUrl, nativeSessionId).read()
+    }
   }
 
   async function autoRegisterCurrentEnv() {
@@ -107,11 +152,11 @@ async function main() {
           processStartedAt: agyProc?.starttime ?? null,
           lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS,
           csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
-          allowRebind: true,
+          allowRebind: asOperator,
           issueSessionToken: false,
         },
         undefined,
-        true
+        asOperator
       ).catch(() => null)
       if (reg?.sessionToken) sessionToken = reg.sessionToken
       if (reg?.agentId) registeredAgentId = reg.agentId
@@ -127,11 +172,11 @@ async function main() {
           explicitAgentId: process.env.TURNBUS_HANDLE ?? undefined,
           displayName: process.env.TURNBUS_DISPLAY_NAME ?? undefined,
           nativeSessionId: process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID,
-          allowRebind: true,
+          allowRebind: asOperator,
           issueSessionToken: false,
         },
         undefined,
-        true
+        asOperator
       ).catch(() => null)
       if (reg?.sessionToken) sessionToken = reg.sessionToken
       if (reg?.agentId) registeredAgentId = reg.agentId
@@ -184,8 +229,8 @@ async function main() {
         display_name: displayName,
         set_workspace_default: setDefault,
       },
-      undefined,
-      true
+      asOperator ? undefined : oldHandle,
+      asOperator
     )
     console.log(JSON.stringify(res, null, 2))
     return
@@ -209,7 +254,7 @@ async function main() {
       if (args[i] === '--desc' && args[i + 1]) description = args[++i]
       else if (args[i] === '--members' && args[i + 1]) members = args[++i].split(',').map(s => s.trim()).filter(Boolean)
     }
-    const res = await api('/api/channels/create', 'POST', { channel, description, members }, undefined, true)
+    const res = await api('/api/channels/create', 'POST', { channel, description, members }, undefined, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -225,7 +270,7 @@ async function main() {
     for (let i = 2; i < args.length; i++) {
       if (args[i] === '--wake' && args[i + 1]) wakeMode = args[++i]
     }
-    const res = await api('/api/channels/join', 'POST', { channel, agent_id: agentId, wake_mode: wakeMode }, undefined, true)
+    const res = await api('/api/channels/join', 'POST', { channel, agent_id: agentId, wake_mode: wakeMode }, agentId, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -237,7 +282,7 @@ async function main() {
       console.error('Usage: turnbus leave <#channel> [agent_id]')
       process.exit(1)
     }
-    const res = await api('/api/channels/leave', 'POST', { channel, agent_id: agentId }, undefined, true)
+    const res = await api('/api/channels/leave', 'POST', { channel, agent_id: agentId }, agentId, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -268,7 +313,7 @@ async function main() {
         wait_seconds: waitSec,
       },
       from,
-      true,
+      asOperator,
       (waitSec + 10) * 1000
     )
     console.log(JSON.stringify(res, null, 2))
@@ -304,7 +349,7 @@ async function main() {
         wait_for: waitFor,
       },
       from,
-      true,
+      asOperator,
       (waitSec + 10) * 1000
     )
     console.log(JSON.stringify(res, null, 2))
@@ -326,7 +371,7 @@ async function main() {
       'POST',
       { fanout_id: fanoutId, wait_seconds: waitSec },
       undefined,
-      true,
+      asOperator,
       (waitSec + 10) * 1000
     )
     console.log(JSON.stringify(res, null, 2))
@@ -350,7 +395,7 @@ async function main() {
         ack_source: 'turnbus_cli',
       },
       caller,
-      true,
+      asOperator,
       (waitSec + 10) * 1000
     )
     console.log(JSON.stringify(res, null, 2))
@@ -368,7 +413,7 @@ async function main() {
     for (let i = 3; i < args.length; i++) {
       if (args[i] === '--from' && args[i + 1]) from = args[++i]
     }
-    const res = await api('/api/channels/post', 'POST', { caller_id: from, channel, message }, from, true)
+    const res = await api('/api/channels/post', 'POST', { caller_id: from, channel, message }, from, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -385,7 +430,7 @@ async function main() {
       if (args[i] === '--for' && args[i + 1]) caller = args[++i]
       else if (args[i] === '--limit' && args[i + 1]) limit = Number(args[++i])
     }
-    const res = await api('/api/channels/read', 'POST', { caller_id: caller, channel, limit }, caller, true)
+    const res = await api('/api/channels/read', 'POST', { caller_id: caller, channel, limit }, caller, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -393,7 +438,7 @@ async function main() {
   if (cmd === 'status' || cmd === 'statuses') {
     const agent = args[1]
     const qs = agent ? `?agent=${encodeURIComponent(agent)}` : ''
-    const res = await api(`/api/agents/status${qs}`, 'GET', undefined, undefined, true)
+    const res = await api(`/api/agents/status${qs}`, 'GET', undefined, undefined, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -419,7 +464,7 @@ async function main() {
       'POST',
       { caller_id: caller, agent_id: agentId, emoji, message, clear },
       caller,
-      true
+      asOperator
     )
     console.log(JSON.stringify(res, null, 2))
     return
@@ -431,7 +476,7 @@ async function main() {
       console.error('Usage: turnbus roles <#channel>')
       process.exit(1)
     }
-    const res = await api(`/api/channels/roles?channel=${encodeURIComponent(channel)}`, 'GET', undefined, undefined, true)
+    const res = await api(`/api/channels/roles?channel=${encodeURIComponent(channel)}`, 'GET', undefined, undefined, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
@@ -442,7 +487,7 @@ async function main() {
     const title = args[3]
     let emoji: string | undefined
     let clear = false
-    let from = 'user'
+    let from = asOperator ? 'user' : inferCaller()
     for (let i = 3; i < args.length; i++) {
       if (args[i] === '--emoji' && args[i + 1] !== undefined) emoji = args[++i]
       else if (args[i] === '--clear') clear = true
@@ -457,19 +502,19 @@ async function main() {
       'POST',
       { caller_id: from, channel, agent_id: targetAgent, title: clear ? undefined : title, emoji, clear },
       from,
-      true
+      asOperator
     )
     console.log(JSON.stringify(res, null, 2))
     return
   }
 
   if (cmd === 'pause' || cmd === 'unpause') {
-    const res = await api('/api/ui/pause', 'POST', { paused: cmd === 'pause' }, undefined, true)
+    const res = await api('/api/ui/pause', 'POST', { paused: cmd === 'pause' }, undefined, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
   }
 
-  console.log(`turnbus CLI
+  console.log(`turnbus CLI (defaults to agent.token; pass --as-operator or TURNBUS_CLI_OPERATOR=1 for operator UI privileges)
 Commands:
   turnbus ui                                                   Print tokenized Web UI URL
   turnbus agents                                               List all registered agents and status
@@ -488,7 +533,7 @@ Commands:
   turnbus inbox [--for <id>] [--wait <sec>]                    Read and ack unread messages
   turnbus post <#channel> <message>                            Post to a group channel
   turnbus read <#channel> [--limit <n>]                        Read group channel history
-  turnbus pause | unpause                                      Pause or unpause native push wakeups`)
+  turnbus --as-operator pause | unpause                        Pause or unpause native push wakeups`)
 }
 
 main()

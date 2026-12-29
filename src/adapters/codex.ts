@@ -619,15 +619,39 @@ export async function deliverToCodexThread(params: {
   } catch (err: any) {
     const msg = String(err?.message ?? err)
     if (/queue is empty|queued submission not found/i.test(msg)) {
-      return {
-        outcome: 'accepted',
-        stage: 'queue_auto_started',
-        receipt: {
-          route: 'thread/queue/add (auto-started)',
-          threadId: params.threadId,
-          clientUserMessageId: params.nativeClientMessageId,
-          queuedSubmissionId,
-        },
+      try {
+        // The queue can remove the submission before the new turn exposes its opening message.
+        for (const delayMs of [0, 100, 300]) {
+          if (delayMs) await Bun.sleep(delayMs)
+          const { result } = await rpc(
+            'thread/turns/list',
+            { threadId: params.threadId, limit: 5, sortDirection: 'desc', itemsView: 'full', deferImages: true },
+            { socketPath: params.socketPath, timeoutMs: 750 }
+          )
+          const turns: unknown = result?.data
+          if (!Array.isArray(turns)) break
+          const turn = turns.find(turn =>
+            typeof turn?.id === 'string' && Array.isArray(turn.items) && turn.items.some(
+              (item: { type?: string; clientId?: string } | null) =>
+                item?.type === 'userMessage' && item.clientId === params.nativeClientMessageId
+            )
+          )
+          if (turn) {
+            return {
+              outcome: 'accepted',
+              stage: 'queue_auto_started',
+              receipt: {
+                route: 'thread/queue/add (auto-started)',
+                threadId: params.threadId,
+                clientUserMessageId: params.nativeClientMessageId,
+                queuedSubmissionId,
+                startedTurnId: turn.id,
+              },
+            }
+          }
+        }
+      } catch {
+        // A failed read leaves the original submission uncertain.
       }
     }
     return {

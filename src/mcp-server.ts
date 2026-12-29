@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getDefaultStateDir, readAgentToken } from './auth.ts'
+import { ClaudeSessionToken } from './claude-session-token.ts'
 import { ToolType } from './db.ts'
 import {
   canonicalizePath,
@@ -144,11 +145,41 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   let resolvedAgentId = deriveInitialHandle()
   let resolvedSessionId: string | null = null
   let sessionToken: string | null = null
+  let sessionResume: { nativeId: string; store: ClaudeSessionToken; savedToken: string | null } | null = null
+  let codexThreadId = tool === 'codex'
+    ? process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID || null
+    : null
   let rememberedNativeSessionId: string | null = null
   let rememberedPid: number | null = process.ppid
   let rememberedProcessStartedAt: string | null = null
   let channelCapable = false
   let initialCredsSent = false
+
+  function loadResumeCredential(nativeId: string): void {
+    if (nativeId.startsWith('pid:') || sessionResume?.nativeId === nativeId) return
+    const store = new ClaudeSessionToken(stateDir, daemonUrl, nativeId)
+    const savedToken = store.read()
+    if (sessionResume) sessionToken = savedToken
+    else sessionToken ??= savedToken
+    sessionResume = { nativeId, store, savedToken }
+  }
+
+  function acceptSessionCredential(registration: {
+    sessionToken?: unknown
+    session?: { native_session_id?: unknown }
+  }): void {
+    const token = registration.sessionToken
+    if (typeof token !== 'string' || !token) return
+    sessionToken = token
+    const nativeId = registration.session?.native_session_id
+    if (typeof nativeId !== 'string' || !nativeId || nativeId.startsWith('pid:')) return
+    if (sessionResume?.nativeId !== nativeId) {
+      sessionResume = { nativeId, store: new ClaudeSessionToken(stateDir, daemonUrl, nativeId), savedToken: null }
+    }
+    if (sessionResume.savedToken === token) return
+    if (sessionResume.store.save(token)) sessionResume.savedToken = token
+    else console.error('[turnbus-mcp] could not save session credential for restart recovery')
+  }
 
   async function apiCall(
     path: string,
@@ -213,7 +244,10 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     else console.error('[turnbus-mcp] registration recovered')
   }
 
-  async function registerAndBind(isHeartbeat = false): Promise<void> {
+  async function registerAndBind(
+    isHeartbeat = false,
+    registrationTrigger?: 'startup_timer' | 'tool_call'
+  ): Promise<void> {
     let nativeSessionId: string | null = null
     let endpointKey: string | null = null
     let pid: number | null = process.ppid
@@ -230,8 +264,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         channelCapable = claudeSess.channelPushEnabled
       }
     } else if (tool === 'codex') {
-      nativeSessionId =
-        process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID || rememberedNativeSessionId || null
+      nativeSessionId = codexThreadId ?? rememberedNativeSessionId
       // Identify this session by the MCP server process itself. Its parent is the shared codex app-server,
       // which would make every session look like one process.
       pid = process.pid
@@ -248,6 +281,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     }
     rememberedPid = pid
     rememberedProcessStartedAt = processStartedAt
+    if (nativeSessionId) loadResumeCredential(nativeSessionId)
 
     // Antigravity's language-server credentials belong to agy sessions only; no other tool forwards them.
     const sendInitialCreds = tool === 'agy' && !isHeartbeat && !initialCredsSent
@@ -261,6 +295,9 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         endpointKey,
         pid,
         processStartedAt,
+        registrationTrigger,
+        mcpPid: process.pid,
+        mcpProcessStartedAt: readProcStat(process.pid)?.starttime ?? null,
         channelCapable,
         lsAddress: sendInitialCreds ? (process.env.ANTIGRAVITY_LS_ADDRESS ?? null) : null,
         csrfToken: sendInitialCreds ? (process.env.ANTIGRAVITY_CSRF_TOKEN ?? null) : null,
@@ -269,16 +306,14 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       if (reg?.ok !== false) {
         noteRegisterOutcome(null)
         initialCredsSent = true
-        const boundNativeId =
-          typeof reg?.session?.native_session_id === 'string' && !reg.session.native_session_id.startsWith('pid:')
-            ? reg.session.native_session_id
-            : nativeSessionId && !nativeSessionId.startsWith('pid:')
-              ? nativeSessionId
-              : null
+        const reportedNativeId = reg?.session?.native_session_id
+        const boundNativeId = typeof reportedNativeId === 'string' && !reportedNativeId.startsWith('pid:')
+          ? reportedNativeId
+          : null
         if (boundNativeId) rememberedNativeSessionId = boundNativeId
         if (reg?.agentId) resolvedAgentId = reg.agentId
         if (reg?.session?.id) resolvedSessionId = reg.session.id
-        if (typeof reg?.sessionToken === 'string' && reg.sessionToken) sessionToken = reg.sessionToken
+        acceptSessionCredential(reg)
         if (wsClient && wsClient.readyState === WebSocket.OPEN && resolvedAgentId) {
           wsClient.send(
             JSON.stringify({
@@ -396,26 +431,19 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   }
 
   let initStarted: Promise<void> | null = null
-  const startInit = (): Promise<void> =>
+  const startInit = (trigger?: 'startup_timer' | 'tool_call'): Promise<void> =>
     (initStarted ??= (async () => {
       await ensureDaemonRunning(daemonUrl)
-      await registerAndBind(false)
+      await registerAndBind(false, trigger)
       connectDaemonWs()
     })())
 
-  // Codex spawns short-lived MCP processes just to list a server's tools (they exit within ~2s). Registering each
-  // one created a ghost agent per probe. A Codex process that has a thread id is a real session and starts at once;
-  // an anonymous one registers on its first tool call, or after it has proven it is staying alive.
-  const deferBackgroundStart =
-    tool === 'codex' && !process.env.CODEX_THREAD_ID && !process.env.CODEX_SESSION_ID
-  if (deferBackgroundStart) {
-    setTimeout(() => void startInit().catch(() => {}), 5000).unref?.()
-  } else {
-    void startInit().catch(() => {})
-  }
+  // Discovery-only Codex clients can stay alive across several requests.
+  // Wait for a tool call carrying host metadata if no ID was supplied at launch.
+  if (tool !== 'codex' || codexThreadId) void startInit().catch(() => {})
 
   setInterval(() => {
-    void registerAndBind(true)
+    if (initStarted) void initStarted.then(() => recoverRegistration()).catch(() => {})
   }, 25_000).unref?.()
 
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -711,8 +739,23 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
   }))
 
   mcp.setRequestHandler(CallToolRequestSchema, async req => {
-    await startInit()
+    const threadId = req.params._meta?.threadId
+    if (tool === 'codex' && typeof threadId === 'string' &&
+        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(threadId)) {
+      const previous = codexThreadId ?? rememberedNativeSessionId
+      if (previous && previous !== threadId) {
+        return { isError: true, content: [{ type: 'text', text: 'This Turnbus MCP connection belongs to a different Codex thread.' }] }
+      }
+      codexThreadId = threadId
+    }
     const name = req.params.name
+    await startInit('tool_call')
+    if (tool === 'codex' && codexThreadId && rememberedNativeSessionId !== codexThreadId) {
+      await recoverRegistration()
+      if (rememberedNativeSessionId !== codexThreadId && name !== 'whoami' && name !== 'bind_session') {
+        return { isError: true, content: [{ type: 'text', text: lastRegisterError ?? 'Could not bind the Codex thread to Turnbus.' }] }
+      }
+    }
     const args = (req.params.arguments ?? {}) as Record<string, any>
 
     try {
@@ -774,7 +817,10 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       if (name === 'bind_session') {
         const requestedNativeId = args.native_session_id
           ? String(args.native_session_id)
-          : rememberedNativeSessionId
+          : codexThreadId ?? rememberedNativeSessionId
+        if (tool === 'codex' && codexThreadId && requestedNativeId && requestedNativeId !== codexThreadId) {
+          return { isError: true, content: [{ type: 'text', text: 'Cannot bind a different thread on this Codex MCP connection.' }] }
+        }
         const setDefault = Boolean(args.set_workspace_default)
         const reg = await apiCall('/api/agents/register', 'POST', {
           tool,
@@ -793,7 +839,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           if (requestedNativeId) rememberedNativeSessionId = requestedNativeId
           if (reg?.agentId) resolvedAgentId = reg.agentId
           if (reg?.session?.id) resolvedSessionId = reg.session.id
-          if (typeof reg?.sessionToken === 'string' && reg.sessionToken) sessionToken = reg.sessionToken
+          acceptSessionCredential(reg)
         }
         // The session token is a bearer credential. Keep it in this process; the model (and any transcript of this
         // call) only needs the public binding.
@@ -901,11 +947,14 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
           message: String(args.message),
           reply_to_id: lookup.message.id,
         })
+        const heldSuffix = res.held
+          ? ` [HELD: ${res.hold_reason ?? 'held'}${res.delivery_notice ? ` — ${res.delivery_notice}` : ''}]`
+          : ''
         return {
           content: [
             {
               type: 'text',
-              text: `Replied to ${origSender} (message_id=${res.message_id}, reply_to_id=${lookup.message.id}, delivery=${res.delivery_status})`,
+              text: `Replied to ${origSender} (message_id=${res.message_id}, reply_to_id=${lookup.message.id}, delivery=${res.delivery_status})${heldSuffix}`,
             },
           ],
         }

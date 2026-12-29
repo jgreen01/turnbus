@@ -53,19 +53,22 @@ async function withDispatcher(
   }
 }
 
-test('repeated holds keep one attempt per reason, back off to five minutes and wake on a capability change', async () => {
+test('stable holds retry slowly, notify once per reason and wake on a capability change', async () => {
   let connected = false
+  const transitions: string[] = []
+  const notifications: string[] = []
   await withDispatcher({
     sendViaClaudeAdapterWs: async () => ({ sent: connected, ackedByAdapter: connected }),
+    onHoldTransition: (_id, _recipient, reason) => transitions.push(reason),
+    onDeliveryStateChange: (_id, _message, _recipient, status) => notifications.push(status),
   }, async (db, dispatcher) => {
     db.upsertAgent({ id: 'reader', tool: 'claude' })
     const { id } = send(db, 'reader')
-    const delays = [15_000, 30_000, 60_000, 120_000, 300_000, 300_000]
-    for (const [index, delay] of delays.entries()) {
+    for (let index = 0; index < 6; index++) {
       if (index > 0) expect(db.wakeHeldDeliveries('reader')).toBe(1)
       expect(await dispatcher.dispatchPending('reader')).toBe(1)
       const row = delivery(db, id)
-      expect(row.next_retry_at! - row.last_hold_at!).toBe(delay)
+      expect(row.next_retry_at! - row.last_hold_at!).toBe(30 * 60_000)
       expect(row).toMatchObject({
         status: 'queued', hold_reason: 'claude_channel_unavailable', hold_count: index + 1,
         last_hold_at: expect.any(Number), attempt_count: 0, active_claim_token: null,
@@ -73,6 +76,8 @@ test('repeated holds keep one attempt per reason, back off to five minutes and w
       expect(await dispatcher.dispatchPending('reader')).toBe(0)
     }
     expect(attempts(db, id)).toEqual([{ stage: 'claude_channel_unavailable', outcome: 'definitely_not_accepted' }])
+    expect(transitions).toEqual(['claude_channel_unavailable'])
+    expect(notifications).toEqual(['queued'])
 
     const secondReason = db.claimDeliveriesForDispatch({ recipientId: 'reader', now: delivery(db, id).next_retry_at! })[0]
     db.completeDeliveryAttempt({
@@ -99,6 +104,64 @@ function setAgyCredentials(roster: RosterManager) {
     conversationId: 'conversation-test', lsAddress: '127.0.0.1:12345', csrfToken: 'test-token', updatedAt: Date.now(),
   })
 }
+
+test('delivery issue totals include the full backlog while the issue list stays bounded', () => {
+  const db = openMemoryDb()
+  db.upsertAgent({ id: 'reader', tool: 'claude' })
+  for (let i = 0; i < 52; i++) {
+    const { id } = send(db, 'reader')
+    db.db.query("UPDATE deliveries SET hold_reason = 'claude_channel_unavailable' WHERE id = ?").run(id)
+  }
+  for (const status of ['unknown', 'failed', 'pushed']) {
+    const { id } = send(db, 'reader')
+    db.db.query('UPDATE deliveries SET status = ? WHERE id = ?').run(status, id)
+  }
+  expect(db.getStuckDeliveries()).toHaveLength(50)
+  expect(db.getDeliveryIssueCounts()).toEqual({ held: 52, unknown: 1, failed: 1, pushedUnacked: 1 })
+})
+
+test.each(['matched', 'unmatched', 'unreadable'] as const)('Codex missing submission with %s turn history', async evidence => {
+  const calls: string[] = []
+  let clientId: string
+  let historyReads = 0
+  await withDispatcher({
+    codexRpc: async (method, params) => {
+      calls.push(method)
+      if (method === 'thread/read') return { requestSent: true, result: { thread: { id: 'native-thread', status: { type: 'idle' } } } }
+      if (method === 'thread/queue/add') {
+        clientId = (params as { clientUserMessageId: string }).clientUserMessageId
+        return { requestSent: true, result: { queuedSubmission: { id: 'queued-item' } } }
+      }
+      if (method === 'thread/turns/list') {
+        historyReads++
+        expect(params).toMatchObject({ threadId: 'native-thread', itemsView: 'full', limit: 5 })
+        if (evidence === 'unreadable') throw new Error('History unavailable')
+        return { requestSent: true, result: { data: [{ id: 'started-turn', items: [
+          { type: 'userMessage', clientId: evidence === 'matched' && historyReads === 2 ? clientId : 'an-unrelated-message' },
+        ] }] } }
+      }
+      throw new Error('queued submission not found')
+    },
+  }, async (db, dispatcher) => {
+    db.upsertAgent({ id: 'reader', tool: 'codex' })
+    db.bindAgentSession({ agentId: 'reader', endpointKey: 'codex:local', nativeSessionId: 'native-thread' })
+    const { id } = send(db, 'reader')
+    expect(await dispatcher.dispatchPending('reader')).toBe(1)
+    expect(await dispatcher.dispatchPending('reader')).toBe(0)
+    expect(calls.slice(0, 3)).toEqual(['thread/read', 'thread/queue/add', 'thread/queue/start'])
+    const expectedReads = { matched: 2, unmatched: 3, unreadable: 1 }[evidence]
+    expect(calls.slice(3)).toEqual(Array(expectedReads).fill('thread/turns/list'))
+    if (evidence === 'matched') {
+      expect(delivery(db, id).status).toBe('pushed')
+      expect(attempts(db, id)).toEqual([{ stage: 'queue_auto_started', outcome: 'accepted' }])
+      const receipt = db.db.query('SELECT native_receipt FROM delivery_attempts WHERE delivery_id = ?').get(id) as { native_receipt: string }
+      expect(JSON.parse(receipt.native_receipt)).toMatchObject({ startedTurnId: 'started-turn', queuedSubmissionId: 'queued-item' })
+    } else {
+      expect(delivery(db, id).status).toBe('unknown')
+      expect(attempts(db, id)).toEqual([{ stage: 'queue_accepted_start_unconfirmed', outcome: 'unknown' }])
+    }
+  })
+})
 
 test.each([
   ['agentapi_nonzero_exit', 'agy'],
@@ -263,7 +326,7 @@ test('maintenance caps completed attempts, prunes older rows and preserves activ
   db.claimDeliveriesForDispatch({ recipientId: 'reader', now: 9_300 })
   expect(db.runMaintenance({
     now: 10_000, attemptRetentionMs: 2_000, maxAttemptsPerDelivery: 2, sessionRetentionMs: 1_000, staleAgentRetentionMs: 1_000,
-  })).toEqual({ prunedAttempts: 2, prunedSessions: 1, prunedAgents: 1 })
+  })).toEqual({ prunedAttempts: 2, prunedSessions: 1, prunedAgents: 1, droppedDeliveries: 0 })
   expect(attempts(db, id).map(({ stage }) => stage)).toEqual(['retry_2', 'retry_3', 'claimed'])
   expect(db.db.query('SELECT id FROM agent_sessions WHERE id = ?').get(oldSession.id)).toBeNull()
   expect(db.getCurrentSession('reader', 10_000)?.id).toBe(currentSession.id)
@@ -290,7 +353,7 @@ test('opening an existing database migrates delivery columns and makes all SQLit
       try {
         expect(delivery(migrated, id)).toMatchObject({ status: 'queued', hold_reason: null, hold_count: 0, last_hold_at: null })
         for (const suffix of ['', '-wal', '-shm']) expect(statSync(path + suffix).mode & 0o777).toBe(0o600)
-        expect(migrated.runMaintenance({ checkpointWal: true })).toEqual({ prunedAttempts: 0, prunedSessions: 0, prunedAgents: 0 })
+        expect(migrated.runMaintenance({ checkpointWal: true })).toEqual({ prunedAttempts: 0, prunedSessions: 0, prunedAgents: 0, droppedDeliveries: 0 })
       } finally {
         migrated.close()
       }

@@ -577,6 +577,7 @@
       hasMoreMessages: false,
       historyLoaded: false,
       stuckDeliveries: [],
+      deliveryIssueCounts: null,
       filterType: "all",
       filterId: null,
       replyToId: null,
@@ -998,6 +999,29 @@
         const btns = document.createElement("span");
         btns.className = "nav-agent-buttons";
         btns.append(statusBtn, renameBtn);
+        if (a.bindingRevision) {
+          const releaseBtn = document.createElement("button");
+          releaseBtn.className = "mini-btn";
+          releaseBtn.textContent = "Release";
+          releaseBtn.title = "Release the disconnected binding for " + a.id;
+          releaseBtn.addEventListener("click", async ev => {
+            ev.stopPropagation();
+            if (!confirm("Release the disconnected binding for " + a.id + "? Reconnect its Turnbus MCP server afterward.")) return;
+            releaseBtn.disabled = true;
+            try {
+              await apiFetch("/api/ui/release-binding", {
+                method: "POST",
+                body: JSON.stringify({ agent_id: a.id, binding_revision: a.bindingRevision }),
+              });
+            } catch (err) {
+              alert("Release failed: " + apiErrorMessage(err));
+            } finally {
+              await refreshState();
+              releaseBtn.disabled = false;
+            }
+          });
+          btns.appendChild(releaseBtn);
+        }
         sub.appendChild(btns);
 
         item.appendChild(row);
@@ -1349,7 +1373,7 @@
 
     function setTimelineStatus(message) {
       timelineStatusEl.textContent = message;
-      timelineToolsEl.hidden = !state.hasMoreMessages && state.stuckDeliveries.length === 0 && !message;
+      timelineToolsEl.hidden = !state.hasMoreMessages && deliveryIssuesEl.hidden && !message;
     }
 
     function formatDeliveryAge(createdAt) {
@@ -1363,9 +1387,19 @@
 
     function renderTimelineTools() {
       const issues = state.stuckDeliveries;
-      deliveryIssuesEl.hidden = issues.length === 0;
-      deliveryIssuesSummaryEl.textContent = "Delivery issues (" + issues.length + ")";
+      const counts = state.deliveryIssueCounts;
+      const issueCount = counts ? counts.held + counts.unknown + counts.failed : issues.length;
+      const pushed = counts?.pushedUnacked || 0;
+      deliveryIssuesEl.hidden = issueCount === 0 && pushed === 0;
+      deliveryIssuesSummaryEl.textContent = "Delivery issues (" + issueCount + ")" +
+        (pushed ? " · " + pushed + " pushed, awaiting acknowledgement" : "");
       deliveryIssuesListEl.textContent = "";
+      if (counts) {
+        const overview = document.createElement("li");
+        overview.textContent = counts.held + " held · " + counts.unknown + " unconfirmed · " + counts.failed + " failed" +
+          (issueCount > issues.length ? " · showing " + issues.length + " of " + issueCount : "");
+        deliveryIssuesListEl.appendChild(overview);
+      }
       for (const delivery of issues) {
         const item = document.createElement("li");
         const status = delivery.status === "unknown" ? "Unconfirmed" : delivery.hold_reason ? "Held" : delivery.status;
@@ -1459,6 +1493,7 @@
         state.channels = data.channels || [];
         state.channelRoles = data.channelRoles || [];
         state.stuckDeliveries = data.stuckDeliveries || [];
+        state.deliveryIssueCounts = data.deliveryIssueCounts || null;
         if (state.historyLoaded) {
           state.messages = mergeMessages(state.messages, data.messages || []);
         } else {
