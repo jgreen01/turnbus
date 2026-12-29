@@ -1178,8 +1178,8 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
       if (senderId === 'user' && authRes.role !== 'ui') {
         return Response.json({ error: "Agent token may not impersonate 'user'" }, { status: 403 })
       }
-      if (!body.to) {
-        return Response.json({ error: "Missing 'to' recipient handle" }, { status: 400 })
+      if (typeof body.to !== 'string' || !body.to.trim()) {
+        return Response.json({ error: "Missing 'to': pass one recipient handle as a string (several recipients: fanout)" }, { status: 400 })
       }
 
       const recipientId = roster.resolveTargetHandle(body.to)
@@ -1298,8 +1298,13 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
         return Response.json({ error: callerCheck.error ?? 'Invalid caller identity', code: callerCheck.code }, { status: 403 })
       }
       const senderId = callerCheck.callerId
-      if (!Array.isArray(body.to) || body.to.length === 0) {
-        return Response.json({ error: "Missing 'to' array of recipient handles" }, { status: 400 })
+      if (!Array.isArray(body.to) || body.to.length === 0 || !body.to.every(to => typeof to === 'string' && to.trim())) {
+        return Response.json({ error: "Missing 'to' array of recipient handles (strings)" }, { status: 400 })
+      }
+      // Checked before sending: a bad value found afterwards would report failure for a fan-out that went out.
+      const waitFor = body.wait_for ?? 'all'
+      if (waitFor !== 'all' && waitFor !== 'any' && !(Number.isInteger(waitFor) && waitFor > 0)) {
+        return Response.json({ error: "'wait_for' must be \"all\", \"any\" or a whole number of replies. Nothing was sent" }, { status: 400 })
       }
 
       const resolvedRecipients = body.to.map(t => roster.resolveTargetHandle(t))
@@ -1328,7 +1333,7 @@ export function startTurnBusDaemon(options: DaemonOptions = {}): RunningDaemon {
           senderId,
           waitIds: fanout.waitIds,
           waitSeconds,
-          waitFor: body.wait_for ?? 'all',
+          waitFor,
           abortSignal: req.signal,
         })
         if (!snap) {

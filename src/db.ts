@@ -160,7 +160,15 @@ export function workspaceChannelSlug(workspacePath: string, takenIds?: Set<strin
   return `#ws-${randomUUID().slice(0, 8)}`
 }
 
+/** What an unset variable turns into when it is stringified. Reserved: not accepted as a whole message or a new name. */
+export function isPlaceholderText(value: string): boolean {
+  return ['undefined', 'null', '[object object]'].includes(value.trim().toLowerCase())
+}
+
 export function normalizeChannelId(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new Error('No channel given: pass the channel name in `channel`, such as "#backend"')
+  }
   const clean = raw.trim().toLowerCase().replace(/^#+/, '')
   if (!clean || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(clean)) {
     throw new Error(`Invalid channel name: '${raw}' (use alphanumeric, '-', '_')`)
@@ -589,6 +597,9 @@ export class TurnBusDB {
     now?: number
   }) {
     const chanId = normalizeChannelId(params.id)
+    if (isPlaceholderText(chanId.slice(1)) && !this.db.query('SELECT 1 FROM channels WHERE id = ?').get(chanId)) {
+      throw new Error(`Invalid channel name '${chanId}': pass the real name in \`channel\`, such as "#backend"`)
+    }
     const now = params.now ?? Date.now()
     const canModify = params.allowModifyExisting !== false
     const description = singleLineLabel(params.description ?? '', 500)
@@ -1204,9 +1215,14 @@ export class TurnBusDB {
   // ===========================================================================
   // Direct Messages, Fan-Out Messages & Correlated Waits
   // ===========================================================================
-  private validateMessageBody(body: string): void {
-    if (!body || body.trim().length === 0) {
-      throw new Error('Message body must not be empty')
+  private validateMessageBody(body: string, field: 'message' | 'text' = 'message'): void {
+    if (typeof body !== 'string' || body.trim().length === 0) {
+      throw new Error(`Message body must not be empty: pass it in \`${field}\`. Nothing was sent`)
+    }
+    if (isPlaceholderText(body)) {
+      throw new Error(
+        `Nothing was sent: the message is the literal text "${body.trim()}", which usually means the text was passed under the wrong parameter name. Pass it in \`${field}\``
+      )
     }
     if (Buffer.byteLength(body, 'utf-8') > MAX_MESSAGE_BYTES) {
       throw new Error(`Message body exceeds maximum size of ${MAX_MESSAGE_BYTES} bytes`)
@@ -2432,7 +2448,7 @@ export class TurnBusDB {
   }): { messageId: string; revisionId: number; body: string } {
     const editorId = normalizeHandle(params.editorId)
     const now = params.now ?? Date.now()
-    this.validateMessageBody(params.newBody)
+    this.validateMessageBody(params.newBody, 'text')
     const tx = this.db.transaction(() => {
       const msg = this.db.query('SELECT * FROM messages WHERE id = ?').get(params.messageId) as MessageRecord | null
       if (!msg) throw new Error(`Unknown message_id: ${params.messageId}`)

@@ -12,6 +12,7 @@ import {
   ToolType,
   TurnBusDB,
   workspaceChannelSlug,
+  isPlaceholderText,
 } from './db.ts'
 
 export { canonicalizePath, canonicalizeWorkspace, isBroadRootWorkspace, isSameOrSubpath, workspaceChannelSlug }
@@ -501,7 +502,9 @@ export class RosterManager {
    * Resolves a target handle by exact ID, alias, or '<tool>:<folder>' selector.
    */
   resolveTargetHandle(target: string): string {
+    if (typeof target !== 'string') throw new Error('A recipient must be a handle string. Nothing was sent')
     const clean = target.trim().toLowerCase().replace(/^@+/, '')
+    if (clean.startsWith('#')) throw new Error(`'${target}' is a channel: use post_channel, not a direct message`)
     if (this.db.getAgent(clean)) return clean
 
     for (const a of this.db.listAgents()) {
@@ -522,6 +525,7 @@ export class RosterManager {
         throw new Error(`Ambiguous workspace target '${target}': matches [${matches.join(', ')}]`)
       }
     }
-    throw new Error(`Unknown recipient handle: '${target}'`)
+    if (isPlaceholderText(clean)) throw new Error('No recipient given: pass the handle in `to`. Nothing was sent')
+    throw new Error(`Unknown recipient handle: '${target}' (list_agents shows the valid handles)`)
   }
 }

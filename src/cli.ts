@@ -23,6 +23,31 @@ function parseCliArgs(rawArgs: string[]): { args: string[]; asOperator: boolean 
   return { args, asOperator }
 }
 
+/** Reads `--flag value` pairs. Anything else is refused, so an unquoted message is never silently cut short. */
+function parseOptions(rest: string[], flags: string[], usage: string): Map<string, string> {
+  const options = new Map<string, string>()
+  for (let i = 0; i < rest.length; i += 2) {
+    const flag = rest[i]!
+    const value = rest[i + 1]
+    if (!flags.includes(flag) || value === undefined || flags.includes(value)) {
+      const problem = flags.includes(flag) ? `${flag} needs a value` : `unexpected argument '${flag}' (quote text that contains spaces)`
+      console.error(`Error: ${problem}. Nothing was sent or changed.\nUsage: ${usage}`)
+      process.exit(1)
+    }
+    options.set(flag, value)
+  }
+  return options
+}
+
+function waitSeconds(value: string | undefined): number {
+  const seconds = Number(value ?? 0)
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    console.error(`Error: --wait must be a number of seconds (got '${value}'). Nothing was sent or changed.`)
+    process.exit(1)
+  }
+  return seconds
+}
+
 async function main() {
   const { args, asOperator } = parseCliArgs(process.argv.slice(2))
   const cmd = args[0] ?? 'help'
@@ -248,12 +273,9 @@ async function main() {
       console.error('Usage: turnbus create-channel <#channel> [--desc <description>] [--members <a,b,c>]')
       process.exit(1)
     }
-    let description = ''
-    let members: string[] = []
-    for (let i = 2; i < args.length; i++) {
-      if (args[i] === '--desc' && args[i + 1]) description = args[++i]
-      else if (args[i] === '--members' && args[i + 1]) members = args[++i].split(',').map(s => s.trim()).filter(Boolean)
-    }
+    const options = parseOptions(args.slice(2), ['--desc', '--members'], 'turnbus create-channel <#channel> [--desc <description>] [--members <a,b,c>]')
+    const description = options.get('--desc') ?? ''
+    const members = (options.get('--members') ?? '').split(',').map(m => m.trim()).filter(Boolean)
     const res = await api('/api/channels/create', 'POST', { channel, description, members }, undefined, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
@@ -261,15 +283,18 @@ async function main() {
 
   if (cmd === 'join') {
     const channel = args[1]
-    const agentId = args[2] ?? inferCaller()
+    const usage = 'turnbus join <#channel> [agent_id] [--wake mention|always|passive]'
     if (!channel) {
-      console.error('Usage: turnbus join <#channel> [agent_id] [--wake mention|always|passive]')
+      console.error(`Usage: ${usage}`)
       process.exit(1)
     }
-    let wakeMode = 'mention'
-    for (let i = 2; i < args.length; i++) {
-      if (args[i] === '--wake' && args[i + 1]) wakeMode = args[++i]
+    const named = args[2] !== undefined && !args[2].startsWith('--') ? args[2] : undefined
+    const wakeMode = parseOptions(args.slice(named ? 3 : 2), ['--wake'], usage).get('--wake') ?? 'mention'
+    if (!['mention', 'always', 'passive'].includes(wakeMode)) {
+      console.error(`Error: --wake must be mention, always or passive (got '${wakeMode}'). Nothing was changed.`)
+      process.exit(1)
     }
+    const agentId = named ?? inferCaller()
     const res = await api('/api/channels/join', 'POST', { channel, agent_id: agentId, wake_mode: wakeMode }, agentId, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
@@ -294,14 +319,10 @@ async function main() {
       console.error('Usage: turnbus send <to> <message> [--from <caller>] [--reply-to <id>] [--wait <sec>]')
       process.exit(1)
     }
-    let from = inferCaller()
-    let replyToId: string | undefined
-    let waitSec = 0
-    for (let i = 3; i < args.length; i++) {
-      if (args[i] === '--from' && args[i + 1]) from = args[++i]
-      else if (args[i] === '--reply-to' && args[i + 1]) replyToId = args[++i]
-      else if (args[i] === '--wait' && args[i + 1]) waitSec = Number(args[++i])
-    }
+    const options = parseOptions(args.slice(3), ['--from', '--reply-to', '--wait'], 'turnbus send <to> "<message>" [--from <caller>] [--reply-to <id>] [--wait <sec>]')
+    const from = options.get('--from') ?? inferCaller()
+    const replyToId = options.get('--reply-to')
+    const waitSec = waitSeconds(options.get('--wait'))
     const res = await api(
       '/api/messages/send',
       'POST',
@@ -327,16 +348,14 @@ async function main() {
       console.error('Usage: turnbus fanout <handle1,handle2,...> <message> [--from <caller>] [--wait <sec>] [--wait-for all|any|<n>]')
       process.exit(1)
     }
-    let from = inferCaller()
-    let waitSec = 0
-    let waitFor: 'all' | 'any' | number = 'all'
-    for (let i = 3; i < args.length; i++) {
-      if (args[i] === '--from' && args[i + 1]) from = args[++i]
-      else if (args[i] === '--wait' && args[i + 1]) waitSec = Number(args[++i])
-      else if (args[i] === '--wait-for' && args[i + 1]) {
-        const val = args[++i]
-        waitFor = val === 'all' || val === 'any' ? val : Number(val)
-      }
+    const options = parseOptions(args.slice(3), ['--from', '--wait', '--wait-for'], 'turnbus fanout <handle1,handle2,...> "<message>" [--from <caller>] [--wait <sec>] [--wait-for all|any|<n>]')
+    const from = options.get('--from') ?? inferCaller()
+    const waitSec = waitSeconds(options.get('--wait'))
+    const rawWaitFor = options.get('--wait-for') ?? 'all'
+    const waitFor = rawWaitFor === 'all' || rawWaitFor === 'any' ? rawWaitFor : Number(rawWaitFor)
+    if (typeof waitFor === 'number' && !(Number.isInteger(waitFor) && waitFor > 0)) {
+      console.error(`Error: --wait-for must be all, any or a whole number (got '${rawWaitFor}'). Nothing was sent.`)
+      process.exit(1)
     }
     const res = await api(
       '/api/messages/fanout',
@@ -409,10 +428,7 @@ async function main() {
       console.error('Usage: turnbus post <#channel> <message> [--from <caller>]')
       process.exit(1)
     }
-    let from = inferCaller()
-    for (let i = 3; i < args.length; i++) {
-      if (args[i] === '--from' && args[i + 1]) from = args[++i]
-    }
+    const from = parseOptions(args.slice(3), ['--from'], 'turnbus post <#channel> "<message>" [--from <caller>]').get('--from') ?? inferCaller()
     const res = await api('/api/channels/post', 'POST', { caller_id: from, channel, message }, from, asOperator)
     console.log(JSON.stringify(res, null, 2))
     return
@@ -517,13 +533,14 @@ async function main() {
   console.log(`turnbus CLI (defaults to agent.token; pass --as-operator or TURNBUS_CLI_OPERATOR=1 for operator UI privileges)
 Commands:
   turnbus ui                                                   Print tokenized Web UI URL
+  turnbus register                                             Register an Antigravity or Codex session
   turnbus agents                                               List all registered agents and status
   turnbus status [agent_id]                                    Query agent status(es)
   turnbus set-status [--for <id>] [--emoji <e>] [--msg <text>] Set or --clear an agent status
   turnbus rename <old> <new> [--display-name <name>] [--default] Rename agent handle / set display name
   turnbus channels                                             List group channels and their workspace paths as JSON
   turnbus create-channel <#channel> [--desc <text>]            Create a runtime group channel
-  turnbus join <#channel> [agent_id] [--wake mention|always]   Add an agent to a channel
+  turnbus join <#channel> [agent_id] [--wake <mode>]           Add an agent (mention, always or passive)
   turnbus leave <#channel> [agent_id]                          Remove an agent from a channel
   turnbus roles <#channel>                                     List per-channel roles
   turnbus set-role <#channel> <id> <title> [--emoji <e>]       Assign or --clear a channel role

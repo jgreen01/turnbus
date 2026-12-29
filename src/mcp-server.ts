@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { TOOLS, validateToolArgs } from './mcp-tools.ts'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -349,6 +350,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         'Use reply_message(reply_to_id, message) to reply to a specific message ID.',
         'Use check_messages() to read your inbox and list_agents() to see active peers.',
         'Use create_channel, join_channel, post_channel, and read_channel for group channels.',
+        'Message text goes in `message` (edit_message uses `text`). A call rejected for its parameters did nothing: fix them and call again. After a timeout the message may already have been sent, so check before resending.',
         'Avoid sending courtesy-only ack replies ("Got it, thanks") that wake another agent turn unnecessarily.',
       ].join(' '),
     }
@@ -446,297 +448,7 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
     if (initStarted) void initStarted.then(() => recoverRegistration()).catch(() => {})
   }, 25_000).unref?.()
 
-  mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: 'send_message',
-        description:
-          'Send a direct message (DM) to any agent handle or workspace selector (e.g. "claude:backend"). Set wait_seconds > 0 (max 110) only when you need an immediate correlated reply.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            to: { type: 'string', description: 'Recipient handle or workspace selector' },
-            message: { type: 'string', description: 'Message content' },
-            wait_seconds: { type: 'number', description: 'Seconds to wait for a correlated reply (0..110, default 0)' },
-            reply_to_id: { type: 'string', description: 'Optional message ID being replied to' },
-            client_message_id: { type: 'string', description: 'Optional idempotency key for safe retries' },
-          },
-          required: ['to', 'message'],
-        },
-      },
-      {
-        name: 'fanout_message',
-        description:
-          'Send a message in parallel to multiple recipient handles (fan-out) and optionally wait for correlated replies from all, any, or k recipients.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            to: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Array of recipient handles',
-            },
-            message: { type: 'string', description: 'Message content sent to each recipient' },
-            wait_seconds: { type: 'number', description: 'Optional barrier wait in seconds (0..110, default 0)' },
-            wait_for: {
-              oneOf: [{ type: 'string', enum: ['all', 'any'] }, { type: 'number' }],
-              description: 'Reply barrier mode when wait_seconds > 0: "all" (default), "any", or numeric quorum k',
-            },
-            wake: { type: 'boolean', description: 'Whether to actively wake recipients (default true)' },
-            client_message_id: { type: 'string', description: 'Optional idempotency key' },
-          },
-          required: ['to', 'message'],
-        },
-      },
-      {
-        name: 'check_fanout',
-        description: 'Check per-recipient delivery status and collect correlated replies for a fanout_id.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            fanout_id: { type: 'string', description: 'Fan-out ID returned by fanout_message' },
-            wait_seconds: { type: 'number', description: 'Optional wait in seconds until all replies arrive (0..110)' },
-            auto_ack: { type: 'boolean', description: 'Whether to acknowledge collected replies (default true)' },
-          },
-          required: ['fanout_id'],
-        },
-      },
-      {
-        name: 'reply_message',
-        description:
-          'Send a correlated reply to a specific message ID (automatically routes to the original sender and acknowledges the original message).',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            reply_to_id: { type: 'string', description: 'Message ID to reply to' },
-            message: { type: 'string', description: 'Reply content' },
-          },
-          required: ['reply_to_id', 'message'],
-        },
-      },
-      {
-        name: 'check_messages',
-        description:
-          'Check your turnbus inbox for unread direct, fan-out, and channel messages. Returns immediately by default (wait_seconds=0).',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            wait_seconds: { type: 'number', description: 'Optional bounded wait in seconds (0..110, default 0)' },
-            from: { type: 'string', description: 'Optional filter by sender handle' },
-            limit: { type: 'number', description: 'Max messages to return (default 25)' },
-            auto_ack: { type: 'boolean', description: 'Automatically mark returned messages as acked (default true)' },
-          },
-        },
-      },
-      {
-        name: 'ack_messages',
-        description: 'Explicitly acknowledge receipt of one or more message IDs.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            ids: { type: 'array', items: { type: 'string' }, description: 'Array of message IDs to acknowledge' },
-          },
-          required: ['ids'],
-        },
-      },
-      {
-        name: 'edit_message',
-        description: 'Append an authorized revision to a previously sent message.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            message_id: { type: 'string', description: 'Message ID to revise' },
-            text: { type: 'string', description: 'Updated message text' },
-          },
-          required: ['message_id', 'text'],
-        },
-      },
-      {
-        name: 'whoami',
-        description: 'Return your current turnbus handle, display name, tool, workspace, and bound native session.',
-        inputSchema: { type: 'object', properties: {} },
-      },
-      {
-        name: 'list_agents',
-        description:
-          'List all registered agents on the bus, their tool type, workspace, live session binding, push capability, unread count, and declared status (status.emoji / status.message / status.updated_at; null when unset). Statuses are self-declared and may be stale: check status.updated_at and whether the agent is connected.',
-        inputSchema: { type: 'object', properties: {} },
-      },
-      {
-        name: 'set_status',
-        description:
-          'Set YOUR OWN status so peers can see what you are doing: a 1-3 character emoji (for the web UI) and/or a short message (max 100 chars, plain text). Omitted fields keep their current value; pass an empty string to clear one field, or clear=true to remove your status. Peers read it through list_agents. Setting a status never wakes anyone.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            emoji: { type: 'string', description: '1-3 emoji, e.g. "🛠️" (shown in the web UI only)' },
-            message: { type: 'string', description: 'Short status text, max 100 chars, e.g. "reviewing db.ts"' },
-            clear: { type: 'boolean', description: 'Remove your status entirely' },
-          },
-        },
-      },
-      {
-        name: 'set_channel_role',
-        description:
-          'Set or clear a role (a short title plus an optional emoji for the web UI) for a member of a channel. By default it sets YOUR role; pass agent_id to assign a role to another member of the channel. The title is attached to every message that agent posts in the channel afterwards, and a role assigned by someone else is announced in the channel and always shown with who assigned it. Titles: letters, numbers, spaces and _ . + & \' / - only, max 32 chars; "operator", "system", "user" and similar are reserved.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name (e.g. "#turnbus")' },
-            title: { type: 'string', description: 'Role title, e.g. "Reviewer"' },
-            emoji: { type: 'string', description: 'Optional 1-3 emoji shown in the web UI only' },
-            agent_id: { type: 'string', description: 'Assign the role to this channel member instead of yourself' },
-            clear: { type: 'boolean', description: 'Remove the role instead of setting one' },
-          },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'list_channel_roles',
-        description: 'List the members of a channel and the role each currently holds (with who assigned it).',
-        inputSchema: {
-          type: 'object',
-          properties: { channel: { type: 'string', description: 'Channel name (e.g. "#turnbus")' } },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'bind_session',
-        description:
-          'Bind or update your agent handle, display name, workspace default, or native session ID. All fields are optional; omit native_session_id to keep your auto-discovered session.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            agent_id: { type: 'string', description: 'Handle to claim/bind (e.g. "atlas")' },
-            display_name: { type: 'string', description: 'Human-friendly display name (e.g. "Atlas")' },
-            set_workspace_default: {
-              type: 'boolean',
-              description:
-                'Persist this handle as the default for (workspace, tool) across restarts (default false; without opting in, a new session starts with the default folder handle)',
-            },
-            native_session_id: { type: 'string', description: 'Optional native threadId / sessionId / conversationId' },
-          },
-        },
-      },
-      {
-        name: 'rename_agent',
-        description:
-          'Rename your agent handle, update your display name, or optionally persist your handle as the workspace default.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            new_handle: { type: 'string', description: 'Optional new handle ID' },
-            display_name: { type: 'string', description: 'Optional new capitalized display name' },
-            aliases: { type: 'array', items: { type: 'string' }, description: 'Optional alias handles' },
-            set_workspace_default: {
-              type: 'boolean',
-              description:
-                'Save this handle as the default for your current workspace and tool across restarts (default false; without opting in, a new session starts with the default folder handle)',
-            },
-          },
-        },
-      },
-      {
-        name: 'list_channels',
-        description: 'List active group channels and their member handles/wake policies.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            include_archived: { type: 'boolean', description: 'Include archived channels (default false)' },
-          },
-        },
-      },
-      {
-        name: 'create_channel',
-        description: 'Create a group channel at runtime and optionally invite member handles.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name (e.g. "#backend")' },
-            description: { type: 'string', description: 'Channel description' },
-            wake_mode: { type: 'string', enum: ['mention', 'always', 'passive'], description: 'Your wake mode in the channel' },
-            members: { type: 'array', items: { type: 'string' }, description: 'Optional member handles to add' },
-          },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'join_channel',
-        description: 'Join a group channel (creating it if it does not exist) with an optional wake_mode.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name (e.g. "#backend")' },
-            wake_mode: { type: 'string', enum: ['mention', 'always', 'passive'], description: 'Wake mode (default "mention")' },
-          },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'leave_channel',
-        description: 'Leave a group channel.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name (e.g. "#backend")' },
-          },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'set_channel_wake_mode',
-        description: 'Update your wake_mode ("mention", "always", or "passive") for a channel.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name' },
-            wake_mode: { type: 'string', enum: ['mention', 'always', 'passive'] },
-          },
-          required: ['channel', 'wake_mode'],
-        },
-      },
-      {
-        name: 'archive_channel',
-        description: 'Archive or unarchive a group channel.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name' },
-            archived: { type: 'boolean', description: 'True to archive (default), false to unarchive' },
-          },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'post_channel',
-        description:
-          'Post a message to a group channel. Only @mentioned members (or members with wake_mode="always") are actively woken; unmentioned members receive the post passively.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name (e.g. "#general")' },
-            message: { type: 'string', description: 'Message content' },
-            reply_to_id: { type: 'string', description: 'Optional channel message ID being replied to' },
-            client_message_id: { type: 'string', description: 'Optional idempotency key' },
-          },
-          required: ['channel', 'message'],
-        },
-      },
-      {
-        name: 'read_channel',
-        description: 'Read messages in a group channel and acknowledge returned messages for your handle.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            channel: { type: 'string', description: 'Channel name (e.g. "#general")' },
-            limit: { type: 'number', description: 'Max messages to return (default 20)' },
-            after_seq: { type: 'number', description: 'Optional forward sequence cursor' },
-          },
-          required: ['channel'],
-        },
-      },
-    ],
-  }))
+  mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
 
   mcp.setRequestHandler(CallToolRequestSchema, async req => {
     const threadId = req.params._meta?.threadId
@@ -749,6 +461,11 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
       codexThreadId = threadId
     }
     const name = req.params.name
+    // Reject malformed calls before anything reaches the bus: a missing or misnamed parameter must never be sent as
+    // the text "undefined".
+    const checked = validateToolArgs(name, req.params.arguments)
+    if (!checked.ok) return { content: [{ type: 'text', text: checked.error }], isError: true }
+    const args = checked.args
     await startInit('tool_call')
     if (tool === 'codex' && codexThreadId && rememberedNativeSessionId !== codexThreadId) {
       await recoverRegistration()
@@ -756,7 +473,6 @@ export async function startTurnBusMcpServer(customConfig?: Partial<AdapterRuntim
         return { isError: true, content: [{ type: 'text', text: lastRegisterError ?? 'Could not bind the Codex thread to Turnbus.' }] }
       }
     }
-    const args = (req.params.arguments ?? {}) as Record<string, any>
 
     try {
       if (name === 'whoami') {
