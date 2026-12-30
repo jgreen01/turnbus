@@ -247,12 +247,34 @@
       font-size: 11px;
     }
     .msg-body {
-      white-space: pre-wrap;
       word-break: break-word;
       font-size: 13px;
       line-height: 1.45;
       color: var(--text);
     }
+    .msg-body p { margin: 0 0 8px; white-space: pre-wrap; }
+    .msg-body > :last-child, .msg-body li > :last-child, .msg-body blockquote > :last-child { margin-bottom: 0; }
+    .msg-body h3, .msg-body h4, .msg-body h5, .msg-body h6 { margin: 4px 0 6px; font-size: 13px; }
+    .msg-body h3 { font-size: 16px; }
+    .msg-body h4 { font-size: 14px; }
+    .msg-body ul, .msg-body ol { margin: 0 0 8px; padding-left: 22px; }
+    .msg-body li > p, .msg-body li > ul, .msg-body li > ol { margin-bottom: 2px; }
+    .msg-body code { font-family: monospace; font-size: 12px; background: var(--bg); border-radius: 3px; padding: 1px 4px; }
+    .msg-body pre {
+      margin: 0 0 8px;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow-x: auto;
+      color-scheme: dark;
+    }
+    .msg-body pre code { padding: 0; white-space: pre; word-break: normal; }
+    .msg-body blockquote { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--border); color: var(--muted); }
+    .msg-body table { display: block; margin: 0 0 8px; border-collapse: collapse; overflow-x: auto; }
+    .msg-body th, .msg-body td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; vertical-align: top; }
+    .msg-body hr { border: 0; border-top: 1px solid var(--border); margin: 8px 0; }
+    .msg-body a { color: var(--accent); }
     .join-event {
       display: flex;
       justify-content: space-between;
@@ -1169,6 +1191,252 @@
       return raw;
     }
 
+    // Markdown for message bodies. The text comes from agents and is untrusted, and this page holds the operator
+    // token, so this only creates elements and sets text: raw HTML stays visible as text, images are never loaded and
+    // only http, https and mailto links are clickable. Underscores are left alone because of names like __init__.
+    const MD_MAX_DEPTH = 6;
+    const MD_LIST_ITEM = /^( *)([-*+]|\d{1,9}[.)])(?: +|\t)([^]*)$/;
+    const MD_HEADING = /^ {0,3}(#{1,6})\s+([^]*)$/;
+    const MD_RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+    const MD_QUOTE = /^ {0,3}> ?/;
+
+    function mdFence(line) {
+      const match = /^ {0,3}(`{3,}|~{3,})([^]*)$/.exec(line);
+      // ```like this``` on one line is inline code, not the start of a block.
+      return match && !(match[1][0] === "`" && match[2].includes("`")) ? match[1] : null;
+    }
+
+    function mdIsTable(lines, i) {
+      const divider = lines[i + 1] || "";
+      if (!lines[i].includes("|") || !divider.includes("|")) return false;
+      // Checked cell by cell: a single pattern for the whole row backtracks badly on long runs of spaces.
+      return divider.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").every(cell => /^:?-+:?$/.test(cell.trim()));
+    }
+
+    function mdStartsBlock(lines, i) {
+      const line = lines[i];
+      const item = MD_LIST_ITEM.exec(line);
+      // A numbered line interrupts a paragraph only when it starts at 1, so a wrapped year does not become a list.
+      return Boolean(mdFence(line) || MD_HEADING.test(line) || MD_RULE.test(line) || MD_QUOTE.test(line) ||
+        (item && (!/\d/.test(item[2]) || parseInt(item[2], 10) === 1)) || mdIsTable(lines, i));
+    }
+
+    function mdAppend(parent, tag, text) {
+      const element = document.createElement(tag);
+      if (text !== undefined) element.textContent = text;
+      parent.appendChild(element);
+      return element;
+    }
+
+    function mdFindBackticks(text, run, from) {
+      for (let at = text.indexOf(run, from); at >= 0;) {
+        let end = at;
+        while (text[end] === "`") end++;
+        if (end - at === run.length && text[at - 1] !== "`") return at;
+        at = text.indexOf(run, end);
+      }
+      return -1;
+    }
+
+    function mdFindCloser(text, mark, from) {
+      for (let at = text.indexOf(mark, from + 1); at >= 0; at = text.indexOf(mark, at + 1)) {
+        const before = text[at - 1];
+        const after = text[at + mark.length] || "";
+        if (/\s/.test(before) || /[\p{L}\p{N}/]/u.test(after)) continue;
+        if (mark === "*" && (before === "*" || after === "*")) continue;
+        return at;
+      }
+      return -1;
+    }
+
+    function mdLink(parent, href) {
+      const link = mdAppend(parent, "a");
+      link.href = href;
+      link.title = href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      return link;
+    }
+
+    function renderInline(parent, text, depth, inLink) {
+      const labelled = /\[((?:[^\[\]\n]|\[[^\[\]\n]*\]){0,500})\]\(\s*((?:[^()\s]|\([^()\s]*\)){1,2000})(?:\s+"[^"\n]{0,200}")?\s*\)/y;
+      const bare = /https?:\/\/[^\s<>"'`]{1,2000}/y;
+      // A delimiter with no closer from here has none further on either; remembering that keeps long input linear.
+      const unclosed = new Set();
+      let plain = "";
+      const flush = () => {
+        if (plain) parent.appendChild(document.createTextNode(plain));
+        plain = "";
+      };
+
+      for (let i = 0; i < text.length;) {
+        const char = text[i];
+        if (char === "\\" && i + 1 < text.length && "\\`*_[]()#|~>".includes(text[i + 1])) {
+          plain += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (char === "`") {
+          let length = 1;
+          while (text[i + length] === "`") length++;
+          const run = "`".repeat(length);
+          const end = unclosed.has(run) ? -1 : mdFindBackticks(text, run, i + length);
+          if (end < 0) {
+            unclosed.add(run);
+            plain += run;
+            i += length;
+            continue;
+          }
+          flush();
+          let code = text.slice(i + length, end);
+          if (code.length > 2 && code.startsWith(" ") && code.endsWith(" ")) code = code.slice(1, -1);
+          mdAppend(parent, "code", code);
+          i = end + length;
+          continue;
+        }
+        if (!inLink && (char === "[" || (char === "!" && text[i + 1] === "["))) {
+          labelled.lastIndex = char === "!" ? i + 1 : i;
+          const match = labelled.exec(text);
+          if (match && /^(?:https?:\/\/|mailto:)/i.test(match[2])) {
+            flush();
+            renderInline(mdLink(parent, match[2]), match[1] || match[2], depth + 1, true);
+            i = labelled.lastIndex;
+            continue;
+          }
+        }
+        if (!inLink && char === "h" && !/[\p{L}\p{N}]/u.test(text[i - 1] || "")) {
+          bare.lastIndex = i;
+          const match = bare.exec(text);
+          if (match) {
+            let url = match[0].replace(/[.,;:!?*~\]}]+$/, "");
+            while (url.endsWith(")") && url.split("(").length < url.split(")").length) url = url.slice(0, -1);
+            flush();
+            mdLink(parent, url).textContent = url;
+            i += url.length;
+            continue;
+          }
+        }
+        const mark = text.startsWith("**", i) ? "**" : text.startsWith("~~", i) ? "~~" : char === "*" ? "*" : null;
+        if (mark) {
+          // Only open after a space or bracket, so globs such as src/**/*.ts stay as written.
+          const opens = (i === 0 || /[\s([{"'\u2014]/.test(text[i - 1])) && /[^\s*~]/.test(text[i + mark.length] || "");
+          if (opens && depth < MD_MAX_DEPTH && !unclosed.has(mark)) {
+            const end = mdFindCloser(text, mark, i + mark.length);
+            if (end >= 0) {
+              flush();
+              const element = mdAppend(parent, mark === "**" ? "strong" : mark === "~~" ? "del" : "em");
+              renderInline(element, text.slice(i + mark.length, end), depth + 1, inLink);
+              i = end + mark.length;
+              continue;
+            }
+            unclosed.add(mark);
+          }
+          plain += mark;
+          i += mark.length;
+          continue;
+        }
+        plain += char;
+        i++;
+      }
+      flush();
+    }
+
+    function renderMarkdown(parent, source, depth = 0) {
+      if (depth >= MD_MAX_DEPTH) {
+        mdAppend(parent, "p", source);
+        return;
+      }
+      const lines = source.replace(/\r\n?/g, "\n").split("\n");
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) {
+          i++;
+          continue;
+        }
+
+        const fence = mdFence(line);
+        if (fence) {
+          const code = [];
+          for (i++; i < lines.length; i++) {
+            const end = lines[i].trim();
+            if (end.startsWith(fence) && end === fence[0].repeat(end.length)) break;
+            code.push(lines[i]);
+          }
+          i++;
+          mdAppend(mdAppend(parent, "pre"), "code", code.join("\n"));
+          continue;
+        }
+
+        const heading = MD_HEADING.exec(line);
+        if (heading) {
+          renderInline(mdAppend(parent, "h" + Math.min(heading[1].length + 2, 6)), heading[2], 0);
+          i++;
+          continue;
+        }
+
+        if (MD_RULE.test(line)) {
+          mdAppend(parent, "hr");
+          i++;
+          continue;
+        }
+
+        if (MD_QUOTE.test(line)) {
+          const quoted = [];
+          while (i < lines.length && MD_QUOTE.test(lines[i])) quoted.push(lines[i++].replace(MD_QUOTE, ""));
+          renderMarkdown(mdAppend(parent, "blockquote"), quoted.join("\n"), depth + 1);
+          continue;
+        }
+
+        if (mdIsTable(lines, i)) {
+          const table = mdAppend(parent, "table");
+          const addRow = (text, tag) => {
+            const row = mdAppend(table, "tr");
+            const cells = text.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/);
+            for (const cell of cells) renderInline(mdAppend(row, tag), cell.trim().replaceAll("\\|", "|"), 0);
+          };
+          addRow(line, "th");
+          for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++) addRow(lines[i], "td");
+          continue;
+        }
+
+        const first = MD_LIST_ITEM.exec(line);
+        if (first) {
+          const indent = first[1].length;
+          const ordered = /\d/.test(first[2]);
+          const list = mdAppend(parent, ordered ? "ol" : "ul");
+          if (ordered) list.start = parseInt(first[2], 10);
+          let item;
+          while (i < lines.length && (item = MD_LIST_ITEM.exec(lines[i])) &&
+                 /\d/.test(item[2]) === ordered && item[1].length >= indent && item[1].length < indent + 2) {
+            const width = item[1].length + item[2].length + 1;
+            const content = [item[3]];
+            let filled = 0;
+            for (i++; i < lines.length; i++) {
+              const spaces = lines[i].length - lines[i].trimStart().length;
+              if (lines[i].trim() ? spaces < indent + 2 : true) {
+                // A blank line stays in the item only if an indented line follows it.
+                if (filled < i) for (filled = i; filled < lines.length && !lines[filled].trim();) filled++;
+                if (lines[i].trim() || filled === lines.length ||
+                    lines[filled].length - lines[filled].trimStart().length < indent + 2) break;
+              }
+              content.push(lines[i].slice(Math.min(spaces, width)));
+            }
+            renderMarkdown(mdAppend(list, "li"), content.join("\n"), depth + 1);
+            // Blank lines between items do not end the list.
+            let next = i;
+            while (next < lines.length && !lines[next].trim()) next++;
+            if (next < lines.length && MD_LIST_ITEM.test(lines[next])) i = next;
+          }
+          continue;
+        }
+
+        const paragraph = [line];
+        for (i++; i < lines.length && lines[i].trim() && !mdStartsBlock(lines, i); i++) paragraph.push(lines[i]);
+        renderInline(mdAppend(parent, "p"), paragraph.join("\n"), 0);
+      }
+    }
+
     function renderStream(forceScrollIfEnabled = false, preserveViewport = false) {
       const prevScrollTop = streamEl.scrollTop;
       const prevScrollHeight = streamEl.scrollHeight;
@@ -1289,7 +1557,13 @@
 
         const body = document.createElement("div");
         body.className = "msg-body";
-        body.textContent = m.body;
+        try {
+          renderMarkdown(body, String(m.body));
+        } catch (err) {
+          // Show the text as sent rather than lose the message list to one message.
+          body.textContent = m.body;
+          console.error("Could not format message " + m.id + ":", err);
+        }
 
         card.appendChild(head);
         card.appendChild(body);

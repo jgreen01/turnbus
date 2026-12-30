@@ -243,6 +243,85 @@ describe('state refresh load', () => {
   })
 })
 
+class FakeNode {
+  children: FakeNode[] = []
+  href?: string
+  start?: number
+  constructor(readonly tag: string, public text = '') {}
+  appendChild(child: FakeNode) {
+    this.children.push(child)
+    return child
+  }
+  set textContent(value: string) {
+    this.children = [new FakeNode('#text', value)]
+  }
+  get html(): string {
+    if (this.tag === '#text') return this.text.replaceAll('<', '&lt;')
+    const inner = this.children.map(c => c.html).join('')
+    if (this.tag === 'root') return inner
+    const attrs = (this.href ? ` href="${this.href}"` : '') + (this.start && this.start !== 1 ? ` start="${this.start}"` : '')
+    return `<${this.tag}${attrs}>${inner}</${this.tag}>`
+  }
+}
+
+describe('markdown in message bodies', () => {
+  const document = { createElement: (tag: string) => new FakeNode(tag), createTextNode: (text: string) => new FakeNode('#text', text) }
+  const renderMarkdown = new Function(
+    'document',
+    `${sliceFunction(script, 'const MD_MAX_DEPTH', 'function renderStream(')}\nreturn renderMarkdown`
+  )(document) as (parent: FakeNode, source: string) => void
+  const md = (source: string) => {
+    const root = new FakeNode('root')
+    renderMarkdown(root, source)
+    return root.html
+  }
+
+  test('formats the markdown agents commonly write', () => {
+    expect(md('## Done\n**2 fixes** in `db.ts`, *not* ~~three~~.')).toBe(
+      '<h4>Done</h4><p><strong>2 fixes</strong> in <code>db.ts</code>, <em>not</em> <del>three</del>.</p>')
+    expect(md('line one\nline two\n\nnext')).toBe('<p>line one\nline two</p><p>next</p>')
+    expect(md('```ts\nconst a = **1**\n\n  b()\n```')).toBe('<pre><code>const a = **1**\n\n  b()</code></pre>')
+    expect(md('```inline``` here')).toBe('<p><code>inline</code> here</p>')
+    expect(md('> quoted\n---')).toBe('<blockquote><p>quoted</p></blockquote><hr></hr>')
+  })
+
+  test('lists, nesting and tables', () => {
+    expect(md('- a\n  - b\n\n- c')).toBe('<ul><li><p>a</p><ul><li><p>b</p></li></ul></li><li><p>c</p></li></ul>')
+    expect(md('3) x\n4) y')).toBe('<ol start="3"><li><p>x</p></li><li><p>y</p></li></ol>')
+    expect(md('It shipped in\n2026. Then more.')).toBe('<p>It shipped in\n2026. Then more.</p>')
+    expect(md('| a | b |\n|---|---|\n| `x` | y \\| z |')).toBe(
+      '<table><tr><th>a</th><th>b</th></tr><tr><td><code>x</code></td><td>y | z</td></tr></table>')
+  })
+
+  test('globs, identifiers and arithmetic are left as written', () => {
+    for (const text of ['src/**/*.ts and tests/*.ts', 'see *.ts and *.js', '__init__ and file_name_here', '2 * 3 * 4', '#turnbus @bob']) {
+      expect(md(text)).toBe(`<p>${text}</p>`)
+    }
+  })
+
+  test('untrusted text cannot add HTML, load images or run script', () => {
+    expect(md('<img src=x onerror=alert(1)>')).toBe('<p>&lt;img src=x onerror=alert(1)></p>')
+    for (const text of ['[x](javascript:alert(1))', '[x](data:text/html,hi)', '[x](/api/ui/pause)', '[x](JavaScript:alert(1))']) {
+      expect(md(text)).not.toContain('<a')
+    }
+    expect(md('![pic](https://example.com/a.png)')).toBe('<p><a href="https://example.com/a.png">pic</a></p>')
+    expect(md('see https://example.com/a_(b).')).toBe(
+      '<p>see <a href="https://example.com/a_(b)">https://example.com/a_(b)</a>.</p>')
+  })
+
+  test('hostile input the size of a whole message still renders quickly', () => {
+    const started = performance.now()
+    for (const unit of ['*a ', '**a ', '[', '[a](', '`', '` ', '> ', '- ', '  - a\n', '|', 'http://', '(*']) {
+      md(unit.repeat(Math.ceil(50_000 / unit.length)))
+    }
+    md('>'.repeat(200_000))
+    md('- a' + '\n'.repeat(100_000) + '  b')
+    md('a|b\n-|' + ' '.repeat(100_000) + 'x')
+    for (const marker of ['#', '-', '```']) md(marker + ' '.repeat(100_000) + '\u2028')
+    expect(performance.now() - started).toBeLessThan(5_000)
+  })
+})
+
 describe('static rules', () => {
   test('no innerHTML-style sinks and no dynamic code', () => {
     expect(script).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function\(/)
