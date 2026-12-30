@@ -1485,7 +1485,43 @@
       return refreshInFlight;
     }
 
+    // Server pushes arrive about once a second on a busy bus. Reload for them at most this often, and not while the
+    // page is hidden. Your own actions call refreshState() directly and stay immediate.
+    const PUSH_REFRESH_INTERVAL_MS = 3000;
+    let lastLoadAt = -Infinity;
+    let pushTimer = null;
+    let staleWhileHidden = false;
+
+    function scheduleRefresh() {
+      if (document.hidden) {
+        staleWhileHidden = true;
+        return;
+      }
+      if (pushTimer !== null) return;
+      pushTimer = setTimeout(() => {
+        pushTimer = null;
+        if (document.hidden) staleWhileHidden = true;
+        else refreshState();
+      }, Math.max(0, lastLoadAt + PUSH_REFRESH_INTERVAL_MS - Date.now()));
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden || !staleWhileHidden) return;
+      staleWhileHidden = false;
+      scheduleRefresh();
+    }
+
+    // Rebuilding a panel is the expensive part, so leave it alone while what it shows is unchanged.
+    const drawnPanels = new Map();
+    function renderIfChanged(panel, shown, render) {
+      const signature = JSON.stringify(shown);
+      if (drawnPanels.get(panel) === signature) return;
+      render();
+      drawnPanels.set(panel, signature);
+    }
+
     async function loadState() {
+      lastLoadAt = Date.now();
       try {
         const data = await apiFetch("/api/ui/state");
         state.paused = Boolean(data.paused);
@@ -1502,9 +1538,18 @@
         }
         updatePauseButton();
         renderViewHeading();
-        renderSidebar();
-        renderTimelineTools();
-        renderStream(false);
+        // lastSeenAt changes on every heartbeat and is never shown. Ages are compared as the text on screen.
+        renderIfChanged("sidebar", [
+          state.agents.map(({ lastSeenAt, ...shown }) => [shown, shown.status && formatDeliveryAge(shown.status.updated_at)]),
+          state.channels,
+          state.channelRoles,
+        ], renderSidebar);
+        renderIfChanged("issues", [
+          state.stuckDeliveries.map(delivery => [delivery, formatDeliveryAge(delivery.created_at)]),
+          state.deliveryIssueCounts,
+          state.hasMoreMessages,
+        ], renderTimelineTools);
+        renderIfChanged("stream", state.messages, () => renderStream(false));
       } catch (err) {
         console.error("Failed to refresh UI state:", err);
       }
@@ -1524,7 +1569,7 @@
             connPill.className = "conn-pill";
             refreshState();
           } else if (msg.type === "state_changed") {
-            refreshState();
+            scheduleRefresh();
           }
         } catch {}
       });
@@ -1535,6 +1580,7 @@
       });
     }
 
+    document.addEventListener("visibilitychange", onVisibilityChange);
     updateAutoScrollButton();
     refreshState();
     connectWs();

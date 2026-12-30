@@ -115,7 +115,7 @@ describe('state refresh coalescing', () => {
         stats.maxActive = Math.max(stats.maxActive, stats.active)
         await new Promise(r => setTimeout(r, fetchDelayMs))
         stats.active--
-        return { paused: false, agents: [], channels: [], channelRoles: [], messages: [], stuckDeliveries: [] }
+        return { paused: false, agents: [], channels: [], channelRoles: [], messages: [{ seq: stats.calls }], stuckDeliveries: [] }
       },
       state: { historyLoaded: false, messages: [], agents: [], channels: [], channelRoles: [], stuckDeliveries: [] } as Record<string, unknown>,
       mergeMessages: (a: unknown[], b: unknown[]) => [...a, ...b],
@@ -149,6 +149,97 @@ describe('state refresh coalescing', () => {
     await refreshState()
     expect(stats.calls).toBe(2)
     expect(stats.maxActive).toBe(1)
+  })
+})
+
+describe('state refresh load', () => {
+  type Data = { agents: Record<string, unknown>[]; messages: unknown[] }
+
+  function harness() {
+    const stats = { calls: 0, sidebar: 0, stream: 0 }
+    const data: Data = { agents: [{ id: 'bob', nativeStatus: 'idle', lastSeenAt: 1 }], messages: [{ seq: 1 }] }
+    const clock = { now: 100_000, timers: [] as { at: number; run: () => void }[] }
+    const document = { hidden: false }
+    const stubs = {
+      apiFetch: async () => {
+        stats.calls++
+        return structuredClone({ ...data, channels: [], channelRoles: [], stuckDeliveries: [] })
+      },
+      state: { historyLoaded: false, messages: [], agents: [], channels: [], channelRoles: [], stuckDeliveries: [] },
+      mergeMessages: (a: unknown[], b: unknown[]) => [...a, ...b],
+      updatePauseButton: () => {},
+      renderViewHeading: () => {},
+      renderSidebar: () => void stats.sidebar++,
+      renderTimelineTools: () => {},
+      renderStream: () => void stats.stream++,
+      formatDeliveryAge: () => 'just now',
+      document,
+      Date: { now: () => clock.now },
+      setTimeout: (run: () => void, ms: number) => clock.timers.push({ at: clock.now + ms, run }),
+    }
+    const make = new Function(
+      ...Object.keys(stubs),
+      `let refreshInFlight = null; let refreshQueued = false;
+      ${sliceFunction(script, 'function refreshState()', 'function connectWs()')}
+      return { refreshState, scheduleRefresh, onVisibilityChange }`
+    )
+    const ui = make(...Object.values(stubs)) as {
+      refreshState: () => Promise<void>
+      scheduleRefresh: () => void
+      onVisibilityChange: () => void
+    }
+    /** Moves the clock forward, running due timers and letting their requests finish. */
+    const advance = async (ms: number) => {
+      const end = clock.now + ms
+      for (let due; (due = clock.timers.find(t => t.at <= end)); ) {
+        clock.timers.splice(clock.timers.indexOf(due), 1)
+        clock.now = Math.max(clock.now, due.at)
+        due.run()
+        await Bun.sleep(0)
+      }
+      clock.now = end
+    }
+    return { ui, stats, data, document, advance }
+  }
+
+  test('a steady stream of server pushes reloads at most once every three seconds', async () => {
+    const { ui, stats, advance } = harness()
+    for (let i = 0; i < 30; i++) {
+      ui.scheduleRefresh()
+      await advance(500)
+    }
+    expect(stats.calls).toBe(6) // t = 0, 3, 6, 9, 12 and 15 s
+  })
+
+  test('nothing is loaded while the page is hidden, and it catches up when shown', async () => {
+    const { ui, stats, document, advance } = harness()
+    document.hidden = true
+    for (let i = 0; i < 10; i++) ui.scheduleRefresh()
+    await advance(10_000)
+    expect(stats.calls).toBe(0)
+    document.hidden = false
+    ui.onVisibilityChange()
+    await advance(0)
+    expect(stats.calls).toBe(1)
+  })
+
+  test('panels are redrawn only when what they show changes', async () => {
+    const { ui, stats, data } = harness()
+    await ui.refreshState()
+    data.agents[0]!.lastSeenAt = 2
+    await ui.refreshState()
+    expect([stats.sidebar, stats.stream]).toEqual([1, 1])
+    data.agents[0]!.nativeStatus = 'active'
+    await ui.refreshState()
+    expect([stats.sidebar, stats.stream]).toEqual([2, 1])
+    data.messages.push({ seq: 2 })
+    await ui.refreshState()
+    expect([stats.sidebar, stats.stream]).toEqual([2, 2])
+  })
+
+  test('server pushes go through the throttle', () => {
+    expect(script).toMatch(/msg\.type === "state_changed"\) \{\s*scheduleRefresh\(\);/)
+    expect(script).toContain('addEventListener("visibilitychange", onVisibilityChange)')
   })
 })
 

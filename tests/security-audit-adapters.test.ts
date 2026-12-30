@@ -355,7 +355,7 @@ test('several Web UI refreshes during a pending snapshot result in a single foll
   const loadState = async (path: string) => {
     expect(path).toBe('/api/ui/state')
     fetched++
-    return fetched === 1 ? firstFetch.promise : { paused: true }
+    return fetched === 1 ? firstFetch.promise : { paused: true, messages: [{ seq: 2 }] }
   }
   const noop = () => {}
   const refresh = runInNewContext(refreshCode + '\nrefreshState', {
@@ -365,7 +365,7 @@ test('several Web UI refreshes during a pending snapshot result in a single foll
   }) as () => Promise<void>
   const updates = [refresh(), refresh(), refresh(), refresh()]
   expect(fetched).toBe(1)
-  firstFetch.resolve({ paused: false })
+  firstFetch.resolve({ paused: false, messages: [{ seq: 1 }] })
   await Promise.all(updates)
   expect(fetched).toBe(2)
   expect(renders).toEqual([false, true])
